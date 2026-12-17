@@ -77,9 +77,18 @@ const KNOWN_PLACEHOLDERS = new Set([
   'replace-with-a-real-secret', 'your-s2s-secret', 'your-secret', 'changeme',
   'change-me', 'change_me', 'placeholder', 'secret', 'example', 'replace-me', 's2s-secret',
   'api-user@example.com',
+  // stolen from autotask-mcp's KNOWN_S2S_PLACEHOLDERS:
+  'password', 'test', 'testing', 'dummy', 'todo', 'fixme', 'replace_me',
+  'xxx', 'xxxx', 'none', 'null', 'undefined', 'set-me', 'setme', 's2s_secret', 'conduit_s2s_secret',
 ]);
+// An unresolved config template like ${user_config.s2s_secret} is never a real
+// secret (stolen from autotask-mcp).
+const UNRESOLVED_TEMPLATE = /^\$\{.+\}$/;
 export function isPlaceholder(value) {
-  return typeof value === 'string' && KNOWN_PLACEHOLDERS.has(value.trim().toLowerCase());
+  if (typeof value !== 'string') return false;
+  const t = value.trim();
+  if (!t) return false;
+  return UNRESOLVED_TEMPLATE.test(t) || KNOWN_PLACEHOLDERS.has(t.toLowerCase());
 }
 
 /** 127.0.0.1, the rest of 127.0.0.0/8, localhost, and ::1 (incl. bracketed / IPv4-mapped). */
@@ -134,6 +143,17 @@ function validateConfig() {
     ['AUTOTASK_INTEGRATION_CODE', CFG.atIntegrationCode],
   ]) {
     if (!val || isPlaceholder(val)) warnings.push(`${name} is missing or a placeholder — Autotask resource lookup will fail`);
+  }
+
+  // Override values must be positive integers (Autotask resource IDs). A
+  // non-integer would be sanitised to garbage upstream and silently degrade to
+  // "run as the API user", so drop it with a warning instead (stolen from
+  // autotask-mcp's parseImpersonationResourceId contract).
+  for (const [email, id] of Object.entries(CFG.overrides)) {
+    if (!Number.isInteger(id) || id <= 0) {
+      warnings.push(`OVERRIDE_MAP["${email}"] = ${JSON.stringify(id)} is not a positive integer — ignored`);
+      delete CFG.overrides[email];
+    }
   }
 
   // Bind host: no real S2S secret → dev mode → force loopback (and refuse a
@@ -223,10 +243,21 @@ async function validateToken(token) {
 
 // ---------------------------------------------------- email → Autotask resource
 let zoneUrl = null;
-const resourceCache = new Map(); // upn (lowercase) → { id: number|null, at: epochMs }
+export const resourceCache = new Map(); // upn (lowercase) → { id: number|null, at: epochMs }
 const POS_TTL = 10 * 60 * 1000; // positive results: 10 min (resource IDs are stable)
 const NEG_TTL = 30 * 1000; // negative results: 30 s (don't hammer Autotask for a missing user)
 const API_TIMEOUT_MS = 30 * 1000; // direct Autotask API calls: 30 s (don't hang on a slow zone)
+export const MAX_CACHE_ENTRIES = 10_000; // stolen from autotask-mcp: bound memory, evict oldest
+const inflight = new Map(); // upn → Promise<number|null> — dedup concurrent lookups (stolen)
+
+export function cacheSet(key, entry) {
+  if (resourceCache.size >= MAX_CACHE_ENTRIES && !resourceCache.has(key)) {
+    const oldest = resourceCache.keys().next().value; // Map preserves insertion order
+    if (oldest !== undefined) resourceCache.delete(oldest);
+  }
+  resourceCache.delete(key);
+  resourceCache.set(key, entry);
+}
 
 function cacheGet(key) {
   const e = resourceCache.get(key);
@@ -258,7 +289,7 @@ async function getZoneUrl() {
  * Resolve the caller's Autotask resource ID.
  * Priority: override map → in-memory cache → live Autotask lookup by email.
  */
-async function resolveResourceId(upn) {
+export async function resolveResourceId(upn) {
   const key = upn.toLowerCase();
 
   if (CFG.overrides[key] !== undefined) return CFG.overrides[key];
@@ -268,37 +299,62 @@ async function resolveResourceId(upn) {
     return cached;
   }
 
-  const zone = await getZoneUrl();
-  const res = await fetch(`${zone}/v1.0/Resources/query`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-      ApiIntegrationcode: CFG.atIntegrationCode,
-      UserName: CFG.atUsername,
-      Secret: CFG.atSecret,
-    },
-    body: JSON.stringify({
-      filter: [{ op: 'eq', field: 'email', value: upn }],
-      MaxRecords: 5,
-    }),
-    signal: AbortSignal.timeout(API_TIMEOUT_MS),
-  });
-  if (!res.ok) throw httpError(502, `Autotask resource lookup failed: HTTP ${res.status}`);
-  const body = await res.json();
-  const items = body.items || [];
-  // Fail closed: prefer an exact (case-insensitive) email match. Autotask `eq`
-  // can be loose, so a single result is unambiguous, but multiple results with
-  // no exact match is a wrong-person risk — reject rather than guess.
-  const exact = items.find((r) => String(r.email || '').toLowerCase() === key);
-  const match = exact || (items.length === 1 ? items[0] : null);
-  if (!match || match.id === undefined) {
-    resourceCache.set(key, { id: null, at: Date.now() });
-    throw httpError(403, `no unambiguous Autotask resource for ${upn} (${items.length} match(es)) — add an OVERRIDE_MAP entry or fix the resource email`);
+  // Dedup concurrent lookups for the same user so a burst doesn't fire N
+  // identical Autotask queries (stolen from autotask-mcp's inflight map).
+  const pending = inflight.get(key);
+  if (pending) return pending;
+
+  const lookup = (async () => {
+    const zone = await getZoneUrl();
+    const res = await fetch(`${zone}/v1.0/Resources/query`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        ApiIntegrationcode: CFG.atIntegrationCode,
+        UserName: CFG.atUsername,
+        Secret: CFG.atSecret,
+      },
+      body: JSON.stringify({
+        // Filter to ACTIVE resources so a departed tech's record is never
+        // impersonated (stolen from autotask-mcp's resolveResourceIdByEmail).
+        filter: [
+          { op: 'eq', field: 'email', value: upn },
+          { op: 'eq', field: 'isActive', value: true },
+        ],
+        MaxRecords: 5,
+      }),
+      signal: AbortSignal.timeout(API_TIMEOUT_MS),
+    });
+    if (!res.ok) throw httpError(502, `Autotask resource lookup failed: HTTP ${res.status}`);
+    const body = await res.json();
+    const items = body.items || [];
+    // A full page means "too many to be sure" — fail closed (autotask-mcp's rule).
+    if (items.length >= 5) {
+      cacheSet(key, { id: null, at: Date.now() });
+      throw httpError(403, `too many Autotask resources for ${upn} (result page full) — add an OVERRIDE_MAP entry`);
+    }
+    // Fail closed: prefer an exact (case-insensitive) email match among ACTIVE
+    // rows. Autotask `eq` can be loose, so a single result is unambiguous, but
+    // multiple results with no exact match is a wrong-person risk — reject.
+    const active = items.filter((r) => r.isActive !== false);
+    const exact = active.find((r) => String(r.email || '').toLowerCase() === key);
+    const match = exact || (active.length === 1 ? active[0] : null);
+    if (!match || match.id === undefined) {
+      cacheSet(key, { id: null, at: Date.now() });
+      throw httpError(403, `no unambiguous Autotask resource for ${upn} (${items.length} match(es)) — add an OVERRIDE_MAP entry or fix the resource email`);
+    }
+    cacheSet(key, { id: match.id, at: Date.now() });
+    log(`resolved ${upn} → Autotask resource ${match.id}${exact ? '' : ' (single loose match)'}`);
+    return match.id;
+  })();
+
+  inflight.set(key, lookup);
+  try {
+    return await lookup;
+  } finally {
+    inflight.delete(key);
   }
-  resourceCache.set(key, { id: match.id, at: Date.now() });
-  log(`resolved ${upn} → Autotask resource ${match.id}${exact ? '' : ' (single loose match)'}`);
-  return match.id;
 }
 
 // ------------------------------------------------- read-only tool gating
@@ -701,7 +757,16 @@ async function handleMcp(req, res) {
 
 // ------------------------------------------------------------------- server
 const server = createServer(async (req, res) => {
-  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  // Parse against a fixed base (only the path is used) and answer 400 on an
+  // unparseable target — never throw out of the listener (stolen from
+  // autotask-mcp c52923d).
+  let url;
+  try {
+    url = new URL(req.url || '/', 'http://localhost');
+  } catch {
+    res.writeHead(400, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ error: 'Bad request' }));
+  }
   try {
     if (url.pathname === '/health') {
       res.writeHead(200, { 'Content-Type': 'application/json' });

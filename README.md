@@ -308,10 +308,11 @@ Operational notes:
 Two dependency-free suites, both run with plain `node` (no test framework):
 
 ```bash
-node test.mjs                # proxy: 77 assertions (tool gating incl. readOnlyHint,
+node test.mjs                # proxy: 90 assertions (tool gating incl. readOnlyHint,
                              #        docs search/get, tools/list merge, override
                              #        normalisation, placeholder-secret detection,
-                             #        loopback bind, header sanitisation)
+                             #        loopback bind, header sanitisation, cache cap,
+                             #        in-flight dedup, active-resource filter)
 node test/scrape.test.mjs    # scraper: 30 assertions (both Autotask HTML layouts,
                              #        field/type detection, with regression fixtures)
 ```
@@ -323,17 +324,19 @@ tests).
 
 ## Known limitations (low risk, documented)
 
-- **JWKS / zone lookups have no in-flight dedup:** if the cache is stale and
-  several requests arrive at once, each fetches (a thundering herd). Harmless —
-  the result is identical — just a few extra calls.
+- **JWKS / zone lookups have no in-flight dedup:** resource lookups are
+  deduped (concurrent calls for one user share a single Autotask query), but
+  the JWKS and zone caches still aren't — if stale and several requests arrive
+  at once, each fetches (a thundering herd). Harmless — the result is
+  identical — just a few extra calls.
 - **Docs tools are answered for single requests only:** a docs call inside a
   JSON-RPC batch is forwarded upstream (and fails there) rather than answered
   locally. Batches are not how the M365 runtime talks to MCP.
 - **SSE tools/list merge assumes single-line `data:` JSON:** correct for how
   MCP emits SSE; a multi-line `data:` payload would not be merged.
-- **`resourceCache` evicts lazily:** an entry is dropped on its next access
-  after its TTL, so a user who is never seen again keeps their entry until
-  restart. Bounded in practice (pilot-scale user counts).
+- **`resourceCache` is capped and evicts oldest-first:** bounded at 10,000
+  entries (stolen from autotask-mcp), so memory can't grow without limit.
+  Expired entries are still dropped lazily on next access.
 - **Client disconnect mid-stream:** if the client drops the connection while
   the proxy is streaming the upstream response, the proxy waits for a `drain`
   that may never come and holds the upstream connection until it finishes.

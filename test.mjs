@@ -1,6 +1,6 @@
 // Unit tests for the read-only tool gating. Run: node test.mjs
 process.env.READ_ONLY = 'true'; // must be set before proxy.mjs is evaluated
-const { isWriteTool, writeToolInCall, searchDocs, mergeDocsToolIntoToolsList, DOCS_TOOL, DOCS_GET_TOOL, getDoc, isPlaceholder, readOnlyHints, sanitizeHeaderValue, isLoopbackBindHost, resolveBindHost } = await import('./proxy.mjs');
+const { isWriteTool, writeToolInCall, searchDocs, mergeDocsToolIntoToolsList, DOCS_TOOL, DOCS_GET_TOOL, getDoc, isPlaceholder, readOnlyHints, sanitizeHeaderValue, isLoopbackBindHost, resolveBindHost, resolveResourceId, resourceCache, cacheSet, MAX_CACHE_ENTRIES } = await import('./proxy.mjs');
 
 let failures = 0;
 function check(label, actual, expected) {
@@ -168,6 +168,80 @@ check('sanitize: strips control chars', sanitizeHeaderValue('abc\x00def\x1fghi')
 check('sanitize: trims whitespace', sanitizeHeaderValue('  padded  '), 'padded');
 check('sanitize: caps length', sanitizeHeaderValue('x'.repeat(300), 10).length, 10);
 check('sanitize: null → empty string', sanitizeHeaderValue(null), '');
+
+// --- stolen from autotask-mcp: expanded placeholder list + template detection ---
+check('placeholder: unresolved ${...} template', isPlaceholder('${user_config.s2s_secret}'), true);
+check('placeholder: password', isPlaceholder('password'), true);
+check('placeholder: test', isPlaceholder('test'), true);
+check('placeholder: xxxx', isPlaceholder('xxxx'), true);
+check('placeholder: real 64-hex secret not flagged', isPlaceholder('a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2'), false);
+
+// --- stolen: cache is bounded (MAX_CACHE_ENTRIES, evict oldest) ---
+{
+  resourceCache.clear();
+  for (let i = 0; i < MAX_CACHE_ENTRIES + 5; i++) cacheSet(`u${i}@x.com`, { id: i, at: Date.now() });
+  check('cache cap: size bounded', resourceCache.size <= MAX_CACHE_ENTRIES, true);
+  check('cache cap: newest entry kept', resourceCache.has(`u${MAX_CACHE_ENTRIES + 4}@x.com`), true);
+  check('cache cap: oldest evicted', resourceCache.has('u0@x.com'), false);
+}
+
+// --- stolen: concurrent lookups for one user share a single query ---
+{
+  resourceCache.clear();
+  const origFetch = globalThis.fetch;
+  let queryCalls = 0;
+  globalThis.fetch = async (url, opts) => {
+    if (url.includes('zoneInformation')) return { ok: true, json: async () => ({ url: 'https://na1.autotask.net/atservicesrest/api' }) };
+    if (url.includes('Resources/query')) { queryCalls++; await new Promise((r) => setTimeout(r, 20)); return { ok: true, json: async () => ({ items: [{ id: 42, email: 'tech@example.com', isActive: true }] }) }; }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+  try {
+    const [a, b] = await Promise.all([resolveResourceId('tech@example.com'), resolveResourceId('tech@example.com')]);
+    check('inflight: both callers get the same id', [a, b], [42, 42]);
+    check('inflight: only one query fired', queryCalls, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+}
+
+// --- stolen: resource lookup filters to ACTIVE resources ---
+{
+  resourceCache.clear();
+  const origFetch = globalThis.fetch;
+  let lastBody = null;
+  globalThis.fetch = async (url, opts) => {
+    if (url.includes('zoneInformation')) return { ok: true, json: async () => ({ url: 'https://na1.autotask.net/atservicesrest/api' }) };
+    if (url.includes('Resources/query')) { lastBody = JSON.parse(opts.body); return { ok: true, json: async () => ({ items: [{ id: 7, email: 'gone@example.com', isActive: true }] }) }; }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+  try {
+    const id = await resolveResourceId('gone@example.com');
+    check('isActive: resolves the active resource', id, 7);
+    check('isActive: query filters isActive=true', lastBody.filter.some((f) => f.field === 'isActive' && f.value === true), true);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+}
+
+// --- stolen: a full result page is treated as ambiguous (fail closed) ---
+{
+  resourceCache.clear();
+  const origFetch = globalThis.fetch;
+  const five = Array.from({ length: 5 }, (_, i) => ({ id: i, email: `x${i}@example.com`, isActive: true }));
+  globalThis.fetch = async (url) => {
+    if (url.includes('zoneInformation')) return { ok: true, json: async () => ({ url: 'https://na1.autotask.net/atservicesrest/api' }) };
+    if (url.includes('Resources/query')) return { ok: true, json: async () => ({ items: five }) };
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+  try {
+    await resolveResourceId('x0@example.com');
+    check('full page: throws (ambiguous)', false, true);
+  } catch (e) {
+    check('full page: throws 403', e.status, 403);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+}
 
 console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURES`);
 process.exit(failures === 0 ? 0 : 1);
