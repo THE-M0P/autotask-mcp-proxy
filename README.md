@@ -96,10 +96,10 @@ Then point **MCP Inspector** at it (the same tool used to prove CIPP worked):
 2. Transport: Streamable HTTP, URL `http://127.0.0.1:8090/mcp`
 3. **No token** → you should see the 401 challenge (proves the OAuth metadata path)
 4. **With a valid token** for `AUDIENCE` + `REQUIRED_SCOPE` → `tools/list`
-   returns the 4 lazy-loading meta-tools **plus the 3 injected tools**
-   (`autotask_docs_search`, `autotask_docs_get`, `autotask_describe_entity`),
-   and `tools/call` on `autotask_list_categories` returns live Autotask data
-   attributed to the token's user (check the proxy log: `user=… resource=… → 200`)
+   returns the 4 lazy-loading meta-tools **plus the 2 injected docs tools**
+   (`autotask_docs_search`, `autotask_docs_get`), and `tools/call` on
+   `autotask_list_categories` returns live Autotask data attributed to the
+   token's user (check the proxy log: `user=… resource=… → 200`)
 
 ### Minting a test token
 
@@ -127,23 +127,23 @@ See `.env.example`. The important ones:
 ## The tools it adds
 
 autotask-mcp has no documentation tool (CIPP's MCP has `SearchDocs`/`GetDoc`).
-The proxy closes that gap with the **same search-then-get pattern** plus a
-**live schema** tool: it injects three tools into the upstream `tools/list`
-response (JSON and SSE) and answers calls for all of them locally — no deps,
-no model, nothing pre-injected, so the agent only pays tokens for what it
-retrieves.
+The proxy closes that gap with the **same search-then-get pattern**: it injects
+two tools into the upstream `tools/list` response (JSON and SSE) and answers
+calls for both locally — no deps, no model, nothing pre-injected, so the agent
+only pays tokens for what it retrieves.
 
 - **`autotask_docs_search(query)`** — keyword search over the corpus; returns a
   ranked shortlist of doc names + snippets.
 - **`autotask_docs_get(name)`** — fetches the full text of one doc (a name from
   the search). This is where the real content — e.g. an entity's full field
   list — comes from.
-- **`autotask_describe_entity(entityName)`** — the **live** field schema:
-  queries the Autotask API (`/{entity}/entityInformation/fields`) for the
-  *current* field names, types, required/picklist/queryable flags, and picklist
-  values. Use it right before a `create_`/`update_` when you need the exact,
-  up-to-date field list (the static corpus can lag the live API). Answered with
-  the requesting user's impersonation id, so it respects their permissions.
+
+For the **live** field schema (current field names, types, picklist values),
+use upstream's `autotask_get_field_info` — it goes through autotask-mcp, so it
+inherits the proxy's impersonation header automatically and respects the
+requesting user's permissions. (The proxy used to inject its own
+`autotask_describe_entity` for this; upstream now does it natively, so the
+proxy's version was dropped.)
 
 ### The corpus (two layers)
 
@@ -301,17 +301,17 @@ Operational notes:
 | `502 upstream unreachable` | The proxy can't reach autotask-mcp | Check `UPSTREAM_URL` and that autotask-mcp is running |
 | `Read-only mode: … is a write operation` | A write was attempted while `READ_ONLY=true` | Expected in phase 1; set `READ_ONLY=false` to enable writes |
 | Won't start: `S2S_SECRET is a known placeholder` | A copied example value is in place | Set a real `S2S_SECRET` (`openssl rand -hex 32`) |
-| `describe_entity failed: HTTP 401` | The keycard can't read that entity (or impersonation is denied) | Check the API user's security level and the user's permissions |
+| `autotask_get_field_info` returns 401/empty | The keycard can't read that entity (or impersonation is denied) | Check the API user's security level and the user's permissions |
 
 ## Tests
 
 Two dependency-free suites, both run with plain `node` (no test framework):
 
 ```bash
-node test.mjs                # proxy: 94 assertions (tool gating incl. readOnlyHint,
-                             #        docs search/get, live describe-entity, tools/list
-                             #        merge, override normalisation, placeholder-secret
-                             #        detection, loopback bind, header sanitisation)
+node test.mjs                # proxy: 77 assertions (tool gating incl. readOnlyHint,
+                             #        docs search/get, tools/list merge, override
+                             #        normalisation, placeholder-secret detection,
+                             #        loopback bind, header sanitisation)
 node test/scrape.test.mjs    # scraper: 30 assertions (both Autotask HTML layouts,
                              #        field/type detection, with regression fixtures)
 ```

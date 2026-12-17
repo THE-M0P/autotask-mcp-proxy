@@ -304,7 +304,7 @@ async function resolveResourceId(upn) {
 // ------------------------------------------------- read-only tool gating
 // autotask-mcp tool prefixes: search_(35) get_(22) list_(7) = read;
 // create_(24) update_(12) delete_(6) + raw_request = write.
-const READ_PREFIXES = ['search_', 'get_', 'list_', 'test_', 'docs_', 'describe_'];
+const READ_PREFIXES = ['search_', 'get_', 'list_', 'test_', 'docs_'];
 const READ_EXACT = new Set(['autotask_router', 'autotask_list_categories', 'autotask_list_category_tools']);
 const WRITE_EXACT = new Set(['autotask_raw_request']);
 // Tool names the upstream marked `annotations.readOnlyHint: true`, harvested
@@ -346,8 +346,10 @@ export function writeToolInCall(rpc) {
 
 // ------------------------------------------------------- docs-as-tools
 // CIPP's MCP exposes SearchDocs/GetDoc over its own documentation; autotask-mcp
-// has no equivalent. The proxy injects one docs tool into tools/list and
-// answers tools/call for it locally, over a small markdown corpus in ./docs.
+// has no equivalent. The proxy injects the docs tools into tools/list and
+// answers tools/call for them locally, over a small markdown corpus in ./docs.
+// (Live field schema is provided upstream by autotask_get_field_info, which
+// inherits the proxy's impersonation header via the normal request path.)
 const DOCS_DIR = process.env.DOCS_DIR || fileURLToPath(new URL('./docs/', import.meta.url));
 const docs = new Map(); // relative path (e.g. "entities/Tasks.md") → markdown
 function loadDocs(dir, rel = '') {
@@ -395,67 +397,6 @@ export const DOCS_GET_TOOL = {
     required: ['name'],
   },
 };
-
-// Live field schema: the scraped docs corpus is static; this tool queries the
-// Autotask API for the CURRENT field list (names, types, required/picklist/
-// queryable flags, picklist values) so a create_/update_ uses exact field names.
-export const DESCRIBE_TOOL = {
-  name: 'autotask_describe_entity',
-  description:
-    'Get the LIVE field schema for an Autotask entity straight from the Autotask API — current field names, data types, and required/picklist/queryable flags, plus picklist values. Use it before a create_/update_ call when you need the exact, up-to-date field list (the static docs from autotask_docs_get can lag the live API). Returns one line per field.',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      entityName: { type: 'string', description: 'Autotask entity name, e.g. "Tasks", "TimeEntries", "Companies"' },
-    },
-    required: ['entityName'],
-  },
-};
-
-/**
- * GET /{entity}/entityInformation/fields on the zone API, using the shared
- * keycard + the requesting user's impersonation id. Returns the raw field list.
- */
-export async function describeEntity(entityName, resourceId) {
-  const base = await getZoneUrl();
-  // Native Autotask API (NOT the gateway): /v1.0 root + ApiIntegrationcode/UserName/Secret
-  // auth headers + ImpersonationResourceId — the same shape autotask-mcp uses for its
-  // own direct calls. (The x-api-key/x-api-secret/x-integration-code headers are the
-  // gateway's, meant for the proxy→autotask-mcp hop, not the Autotask API.)
-  const url = `${base}/v1.0/${encodeURIComponent(entityName)}/entityInformation/fields`;
-  const res = await fetch(url, {
-    headers: {
-      Accept: 'application/json',
-      ApiIntegrationcode: CFG.atIntegrationCode,
-      UserName: CFG.atUsername,
-      Secret: CFG.atSecret,
-      ImpersonationResourceId: sanitizeHeaderValue(resourceId),
-    },
-    signal: AbortSignal.timeout(API_TIMEOUT_MS),
-  });
-  if (!res.ok) throw httpError(502, `Autotask field lookup failed: HTTP ${res.status}`);
-  const body = await res.json();
-  return body?.fields || body?.items || [];
-}
-
-/** Render the live field list as compact markdown (one line per field). */
-export function renderFields(entityName, fields) {
-  if (!fields.length) return `No fields returned for entity "${entityName}".`;
-  const lines = [`# ${entityName} — live field schema (${fields.length} fields)`, ''];
-  for (const f of fields) {
-    const flags = [
-      f.isRequired ? 'required' : null,
-      f.isPickList ? `picklist(${(f.picklistValues || []).length})` : null,
-      f.isQueryable === false ? 'not-queryable' : null,
-    ].filter(Boolean).join(', ');
-    lines.push(`- **${f.name}** \`${f.dataType || '?'}\`${flags ? ` — ${flags}` : ''}`);
-    if (f.isPickList && f.picklistValues?.length) {
-      const vals = f.picklistValues.filter((v) => v.isActive !== false).map((v) => v.value ?? v.name).slice(0, 30);
-      lines.push(`  - values: ${vals.join(', ')}${f.picklistValues.length > 30 ? ' …' : ''}`);
-    }
-  }
-  return lines.join('\n');
-}
 
 function firstSnippet(md, chars = 400) {
   const body = md.replace(/^#+\s.*\n?/, '').trim();
@@ -533,31 +474,6 @@ function respondDocsCall(res, rpc) {
   );
 }
 
-/** Live field schema: answered locally via a direct Autotask API call. */
-async function respondDescribeCall(res, rpc, resourceId) {
-  const args = rpc.params?.arguments || {};
-  const entityName = String(args.entityName || '').trim();
-  const reply = (text, isError, status = 200) => {
-    res.writeHead(status, { 'Content-Type': 'application/json' });
-    res.end(
-      JSON.stringify({
-        jsonrpc: '2.0',
-        id: rpc.id ?? null,
-        result: { content: [{ type: 'text', text }], isError },
-      })
-    );
-  };
-  if (!entityName) return reply('Missing entityName. Pass an Autotask entity name, e.g. "Tasks".', true);
-  try {
-    const fields = await describeEntity(entityName, resourceId);
-    log(`describe: "${entityName}" → ${fields.length} field(s)`);
-    reply(renderFields(entityName, fields), false);
-  } catch (e) {
-    log(`describe: "${entityName}" failed: ${e.message}`);
-    reply(`describe_entity failed: ${e.message}`, true, e.status || 502);
-  }
-}
-
 /** Record the upstream's own read-only classification (annotations.readOnlyHint). */
 function harvestReadOnlyHints(obj) {
   for (const tool of obj?.result?.tools || []) {
@@ -584,7 +500,7 @@ export async function mergeDocsToolIntoToolsList(upstream) {
     harvestReadOnlyHints(obj);
     if (!obj?.result?.tools) return false;
     let changed = false;
-    for (const tool of [DOCS_TOOL, DOCS_GET_TOOL, DESCRIBE_TOOL]) {
+    for (const tool of [DOCS_TOOL, DOCS_GET_TOOL]) {
       if (!obj.result.tools.some((t) => t.name === tool.name)) {
         obj.result.tools.push(tool);
         changed = true;
@@ -708,11 +624,6 @@ async function handleMcp(req, res) {
     (rpc.params?.name === DOCS_TOOL.name || rpc.params?.name === DOCS_GET_TOOL.name)
   ) {
     return respondDocsCall(res, rpc);
-  }
-
-  // live field schema: answered locally via a direct Autotask API call
-  if (rpc?.method === 'tools/call' && rpc.params?.name === DESCRIBE_TOOL.name) {
-    return respondDescribeCall(res, rpc, resourceId);
   }
 
   const writeTool = writeToolInCall(rpc);

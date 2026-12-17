@@ -8,7 +8,10 @@
 
 services:
   autotask-mcp:
-    image: ghcr.io/wyre-ai/autotask-mcp:latest
+    # Pinned for reproducibility (they ship dep fixes; :latest can drift).
+    # Verified contract-compatible: gateway headers, impersonation header,
+    # S2S format, lazy-load meta-tools, readOnlyHint annotations.
+    image: ghcr.io/wyre-ai/autotask-mcp:v2.46.0
     container_name: autotask-mcp
     environment:
       MCP_TRANSPORT: http
