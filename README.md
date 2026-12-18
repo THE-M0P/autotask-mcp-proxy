@@ -118,10 +118,16 @@ See `.env.example`. The important ones:
 | `AUTOTASK_USERNAME` / `AUTOTASK_SECRET` / `AUTOTASK_INTEGRATION_CODE` | the shared keycard |
 | `S2S_SECRET` | must equal autotask-mcp's `CONDUIT_S2S_SECRET` |
 | `TENANT_ID` | your organisation's Entra tenant (token tenant/issuer check) |
-| `AUDIENCE` | client ID of the "Autotask-MCP resource app" registration (token `aud` check) |
+| `AUDIENCE` | accepted token `aud` values, comma-separated (client ID and/or Entra-SSO URI) |
 | `REQUIRED_SCOPE` | delegated scope that registration exposes (e.g. `autotask_access`) |
+| `REQUIRED_APP_ROLE` | app role the token must carry (reads included); empty = not enforced |
+| `ALLOWED_CLIENT_APPS` | client apps (`azp`) allowed to call, comma-separated; empty = not enforced |
+| `EXACT_EMAIL_MATCH_ONLY` | `true` (default) = exact email match only; `false` also accepts a single loose match |
+| `TOOL_ALLOWLIST` | comma-separated upstream tool names to pass through; empty = allow all (`autotask_raw_request` always blocked) |
+| `LOG_FORMAT` | `json` = one structured audit record per call |
+| `PUBLIC_BASE_URL` | public base URL for OAuth metadata / 401 challenge; empty = use request Host |
 | `OVERRIDE_MAP` | optional JSON `{"email": resourceId}` for edge cases |
-| `READ_ONLY` | `true` (default) rejects write tools — pilot phase 1 |
+| `READ_ONLY` | `true` (default, fail-safe) rejects write tools — pilot phase 1 |
 | `PROXY_ALLOW_INSECURE_DEV` | `1` allows an empty `S2S_SECRET` (local dev only) |
 
 ## The tools it adds
@@ -211,6 +217,14 @@ can't tell who actually asked.)
    AI guessing.
 
 > Effective permission = `API user level ∩ requesting user level`.
+
+**Reads are the unverified part.** Autotask documents impersonation as
+*attribution for creates/edits*; nothing in the REST docs or the upstream server
+claims it narrows what a **query** returns. So treat the API user's security
+level as the real ceiling for reads until pilot test V-06 (same query as a
+full-access user vs a restricted user) proves otherwise. That is why the
+design pairs impersonation with a restricted API-user security level and a tool
+allow-list rather than relying on impersonation alone for reads.
 
 **Why this is the accurate boundary:** the toolbox includes an escape-hatch
 tool (`autotask_raw_request`) that can call any Autotask endpoint — so any

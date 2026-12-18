@@ -1,6 +1,6 @@
 // Unit tests for the read-only tool gating. Run: node test.mjs
 process.env.READ_ONLY = 'true'; // must be set before proxy.mjs is evaluated
-const { isWriteTool, writeToolInCall, searchDocs, mergeDocsToolIntoToolsList, DOCS_TOOL, DOCS_GET_TOOL, getDoc, isPlaceholder, readOnlyHints, sanitizeHeaderValue, isLoopbackBindHost, resolveBindHost, resolveResourceId, resourceCache, cacheSet, MAX_CACHE_ENTRIES } = await import('./proxy.mjs');
+const { isWriteTool, writeToolInCall, searchDocs, mergeDocsToolIntoToolsList, DOCS_TOOL, DOCS_GET_TOOL, getDoc, isPlaceholder, readOnlyHints, sanitizeHeaderValue, isLoopbackBindHost, resolveBindHost, resolveResourceId, resourceCache, cacheSet, MAX_CACHE_ENTRIES, CFG, targetTool, policyDecision, TOOL_ALLOWLIST } = await import('./proxy.mjs');
 
 let failures = 0;
 function check(label, actual, expected) {
@@ -238,6 +238,89 @@ check('placeholder: real 64-hex secret not flagged', isPlaceholder('a1b2c3d4e5f6
     check('full page: throws (ambiguous)', false, true);
   } catch (e) {
     check('full page: throws 403', e.status, 403);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+}
+
+// --- F2: read-only is the fail-safe default ---
+check('F2: readOnly defaults to true when unset', CFG.readOnly, true);
+
+// --- F1: the meta-tool's real arg is toolName ---
+{
+  const r = { method: 'tools/call', params: { name: 'autotask_execute_tool', arguments: { toolName: 'autotask_create_ticket' } } };
+  check('F1: targetTool reads toolName', targetTool(r), 'autotask_create_ticket');
+  const legacy = { method: 'tools/call', params: { name: 'autotask_execute_tool', arguments: { tool: 'autotask_create_ticket' } } };
+  check('F1: targetTool falls back to tool', targetTool(legacy), 'autotask_create_ticket');
+  const direct = { method: 'tools/call', params: { name: 'autotask_search_tickets' } };
+  check('F1: targetTool passes direct name through', targetTool(direct), 'autotask_search_tickets');
+  // the actual F1 bug: a write in the meta-tool must be caught by the read-only gate
+  check('F1: write in meta-tool (toolName) is caught', writeToolInCall(r), 'autotask_create_ticket');
+}
+
+// --- policyDecision: raw_request always blocked, allow-list, role-gated writes ---
+{
+  const ro = { method: 'tools/call', params: { name: 'autotask_raw_request', arguments: { method: 'POST', path: '/Tickets' } } };
+  check('policy: raw_request blocked even when not readOnly', policyDecision(ro, { roles: ['Autotask.Writer'] }), 'blocked: autotask_raw_request');
+
+  TOOL_ALLOWLIST.add('autotask_search_tickets');
+  const listed = { method: 'tools/call', params: { name: 'autotask_search_tickets' } };
+  const unlisted = { method: 'tools/call', params: { name: 'autotask_get_company' } };
+  check('policy: allow-listed tool passes', policyDecision(listed, { roles: [] }), null);
+  check('policy: non-allow-listed tool rejected', policyDecision(unlisted, { roles: [] }), 'not allow-listed: autotask_get_company');
+  TOOL_ALLOWLIST.clear();
+
+  // write needs read-only-off + the writer role
+  const w = { method: 'tools/call', params: { name: 'autotask_create_ticket' } };
+  const savedReadOnly = CFG.readOnly;
+  CFG.readOnly = false;
+  CFG.requiredAppRole = 'Autotask.Writer';
+  check('policy: write without role rejected', policyDecision(w, { roles: [] }), 'write not permitted: autotask_create_ticket');
+  check('policy: write with role passes', policyDecision(w, { roles: ['Autotask.Writer'] }), null);
+  CFG.requiredAppRole = '';
+  CFG.readOnly = savedReadOnly;
+}
+
+// --- F5: exact-match-only drops the loose single match ---
+{
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (url.includes('zoneInformation')) return { ok: true, json: async () => ({ url: 'https://na1.autotask.net/atservicesrest/api' }) };
+    if (url.includes('Resources/query')) return { ok: true, json: async () => ({ items: [{ id: 9, email: 'someone-else@example.com', isActive: true }] }) };
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+  try {
+    resourceCache.clear();
+    CFG.exactEmailOnly = true;
+    let threw = null;
+    try { await resolveResourceId('me@example.com', 'oid-1'); } catch (e) { threw = e; }
+    check('F5: exact-only rejects a loose single match', threw && threw.status, 403);
+
+    resourceCache.clear();
+    CFG.exactEmailOnly = false;
+    const id = await resolveResourceId('me@example.com', 'oid-2');
+    check('F5: loose mode accepts the single match', id, 9);
+    CFG.exactEmailOnly = true;
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+}
+
+// --- F4: cache is keyed on oid, not upn ---
+{
+  resourceCache.clear();
+  const origFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async (url) => {
+    if (url.includes('zoneInformation')) return { ok: true, json: async () => ({ url: 'https://na1.autotask.net/atservicesrest/api' }) };
+    if (url.includes('Resources/query')) { calls++; return { ok: true, json: async () => ({ items: [{ id: 5, email: 'tech@example.com', isActive: true }] }) }; }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+  try {
+    await resolveResourceId('tech@example.com', 'oid-A');
+    await resolveResourceId('tech@example.com', 'oid-A'); // same oid → cached, no second query
+    check('F4: same oid reuses the cache (one query)', calls, 1);
+    check('F4: cache keyed on oid', resourceCache.has('oid-A'), true);
   } finally {
     globalThis.fetch = origFetch;
   }

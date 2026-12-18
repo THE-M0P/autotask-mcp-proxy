@@ -40,7 +40,7 @@ function safeJson(raw, fallback) {
   }
 }
 
-const CFG = {
+export const CFG = {
   port: Number(process.env.PORT || 8080),
   host: process.env.HOST || '', // '' → 0.0.0.0 in prod, forced 127.0.0.1 in dev
   upstream: (process.env.UPSTREAM_URL || 'http://autotask-mcp:8080').replace(/\/+$/, ''),
@@ -49,18 +49,36 @@ const CFG = {
   atIntegrationCode: process.env.AUTOTASK_INTEGRATION_CODE || '',
   s2sSecret: process.env.S2S_SECRET || '',
   tenantId: process.env.TENANT_ID || '',
-  audience: process.env.AUDIENCE || '', // expected token `aud` (resource app client ID)
+  // Bicep passes AUDIENCE as a comma-joined list (client id + Entra-SSO URI); accept any.
+  audiences: (process.env.AUDIENCE || '').split(',').map((s) => s.trim()).filter(Boolean),
   requiredScope: process.env.REQUIRED_SCOPE || '', // e.g. "autotask_access"
+  requiredAppRole: process.env.REQUIRED_APP_ROLE || '', // e.g. "Autotask.User"
+  allowedClientApps: (process.env.ALLOWED_CLIENT_APPS || '').split(',').map((s) => s.trim()).filter(Boolean), // azp allow-list
+  exactEmailOnly: (process.env.EXACT_EMAIL_MATCH_ONLY ?? 'true').toLowerCase() !== 'false', // F5: no loose single match
+  logFormat: (process.env.LOG_FORMAT || '').toLowerCase(), // 'json' → structured audit record (F6)
+  publicBase: (process.env.PUBLIC_BASE_URL || '').replace(/\/+$/, ''), // F8: metadata base instead of Host
   // edge cases: {"someone@company.com": 12345} — keys normalised to lowercase
   // so a mixed-case entry still matches the lowercased UPN lookup
   overrides: Object.fromEntries(
     Object.entries(safeJson(process.env.OVERRIDE_MAP, {}) || {}).map(([k, v]) => [String(k).toLowerCase(), v])
   ),
-  // CIPP-style read-only surface: reject write tools (pilot phase 1)
-  readOnly: (process.env.READ_ONLY || 'false').toLowerCase() === 'true',
+  // F2 fail-safe: read-only unless explicitly set to "false".
+  readOnly: String(process.env.READ_ONLY ?? 'true').toLowerCase() !== 'false',
 };
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
+
+// F6: one structured audit record per call when LOG_FORMAT=json; plain line otherwise.
+function logCall(e) {
+  if (CFG.logFormat === 'json') {
+    log(JSON.stringify({
+      time: new Date().toISOString(), oid: e.oid, upn: e.upn, resourceId: e.resourceId,
+      tool: e.tool, status: e.status, durationMs: e.durationMs,
+    }));
+  } else {
+    log(`${e.method} /mcp user=${e.upn} resource=${e.resourceId} → ${e.status} (${e.durationMs}ms)`);
+  }
+}
 
 function httpError(status, message) {
   const e = new Error(message);
@@ -173,8 +191,8 @@ function validateConfig() {
 let jwksCache = null;
 let jwksFetchedAt = 0;
 
-async function getJwks() {
-  if (jwksCache && Date.now() - jwksFetchedAt < 10 * 60 * 1000) return jwksCache;
+async function getJwks(force = false) {
+  if (!force && jwksCache && Date.now() - jwksFetchedAt < 10 * 60 * 1000) return jwksCache;
   const wellKnown = `https://login.microsoftonline.com/${CFG.tenantId}/v2.0/.well-known/openid-configuration`;
   const oc = await (await fetch(wellKnown)).json();
   jwksCache = await (await fetch(oc.jwks_uri)).json();
@@ -211,9 +229,14 @@ async function validateToken(token) {
 
   if (header.alg !== 'RS256') throw httpError(401, `unsupported alg ${header.alg}`);
 
-  const jwks = await getJwks();
-  const jwk = jwks.keys.find((k) => k.kid === header.kid);
-  if (!jwk) throw httpError(401, 'unknown signing key (JWKS stale?)');
+  let jwks = await getJwks();
+  let jwk = jwks.keys.find((k) => k.kid === header.kid);
+  if (!jwk) {
+    // F10: Microsoft rotates signing keys; refresh once before giving up.
+    jwks = await getJwks(true);
+    jwk = jwks.keys.find((k) => k.kid === header.kid);
+  }
+  if (!jwk) throw httpError(401, 'unknown signing key');
   const publicKey = createPublicKey({ key: jwk, format: 'jwk' });
 
   const ok = createVerify('RSA-SHA256').update(`${h64}.${p64}`).verify(publicKey, sig);
@@ -231,7 +254,10 @@ async function validateToken(token) {
     if (!claims.iss || claims.iss !== expectedIss) throw httpError(401, 'wrong issuer');
   }
   const audiences = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
-  if (CFG.audience && !audiences.includes(CFG.audience)) throw httpError(401, 'wrong audience');
+  if (CFG.audiences.length && !CFG.audiences.some((a) => audiences.includes(a))) throw httpError(401, 'wrong audience');
+  // F3: only the configured client apps (Copilot token store / OAuth client) may call.
+  if (CFG.allowedClientApps.length && !CFG.allowedClientApps.includes(claims.azp)) throw httpError(401, 'client not allowed');
+  if (claims.idtyp === 'app') throw httpError(401, 'app-only token');
   if (CFG.requiredScope && !String(claims.scope || '').split(' ').includes(CFG.requiredScope)) {
     throw httpError(401, 'missing required scope');
   }
@@ -289,10 +315,12 @@ async function getZoneUrl() {
  * Resolve the caller's Autotask resource ID.
  * Priority: override map → in-memory cache → live Autotask lookup by email.
  */
-export async function resolveResourceId(upn) {
-  const key = upn.toLowerCase();
+export async function resolveResourceId(upn, oid) {
+  const upnKey = upn.toLowerCase();
+  // F4: cache on the stable oid; the UPN is only the Autotask lookup value.
+  const key = oid || upnKey;
 
-  if (CFG.overrides[key] !== undefined) return CFG.overrides[key];
+  if (CFG.overrides[upnKey] !== undefined) return CFG.overrides[upnKey];
   const cached = cacheGet(key);
   if (cached !== undefined) {
     if (cached === null) throw httpError(403, `no Autotask resource for ${upn} (cached) — add an OVERRIDE_MAP entry or fix the resource email`);
@@ -338,8 +366,9 @@ export async function resolveResourceId(upn) {
     // rows. Autotask `eq` can be loose, so a single result is unambiguous, but
     // multiple results with no exact match is a wrong-person risk — reject.
     const active = items.filter((r) => r.isActive !== false);
-    const exact = active.find((r) => String(r.email || '').toLowerCase() === key);
-    const match = exact || (active.length === 1 ? active[0] : null);
+    const exact = active.find((r) => String(r.email || '').toLowerCase() === upnKey);
+    // F5: exact case-insensitive match only (unless EXACT_EMAIL_MATCH_ONLY=false).
+    const match = CFG.exactEmailOnly ? exact : (exact || (active.length === 1 ? active[0] : null));
     if (!match || match.id === undefined) {
       cacheSet(key, { id: null, at: Date.now() });
       throw httpError(403, `no unambiguous Autotask resource for ${upn} (${items.length} match(es)) — add an OVERRIDE_MAP entry or fix the resource email`);
@@ -384,17 +413,47 @@ export function isWriteTool(name) {
  * lazy-loading meta-tool (autotask_execute_tool carries the real tool in
  * arguments.tool) and JSON-RPC batch arrays.
  */
+const RAW_REQUEST = 'autotask_raw_request';
+// F1/F3: explicit tool allow-list (Bicep TOOL_ALLOWLIST). Empty = allow all.
+export const TOOL_ALLOWLIST = new Set(
+  (process.env.TOOL_ALLOWLIST || '').split(',').map((s) => s.trim()).filter(Boolean)
+);
+
+/** The tool a tools/call actually targets: the nested tool for the meta-tool, else the name. */
+export function targetTool(r) {
+  const name = r?.params?.name;
+  if (name !== 'autotask_execute_tool') return name;
+  // F1: upstream's meta-tool requires `toolName`; `tool` is a legacy fallback.
+  return r.params?.arguments?.toolName ?? r.params?.arguments?.tool ?? '__missing__';
+}
+
 export function writeToolInCall(rpc) {
   if (!CFG.readOnly || !rpc) return null;
-  const requests = Array.isArray(rpc) ? rpc : [rpc];
-  for (const r of requests) {
+  for (const r of Array.isArray(rpc) ? rpc : [rpc]) {
+    if (r?.method !== 'tools/call') continue;
+    const tool = targetTool(r);
+    if (isWriteTool(tool)) return tool;
+  }
+  return null;
+}
+
+/**
+ * Full gateway policy (F1/F3/F5): raw_request always blocked, allow-list enforced,
+ * and writes need read-only-off plus the writer role. Returns a reason or null.
+ */
+export function policyDecision(rpc, claims) {
+  if (!rpc) return null;
+  const roles = claims?.roles || [];
+  for (const r of Array.isArray(rpc) ? rpc : [rpc]) {
     if (r?.method !== 'tools/call') continue;
     const name = r.params?.name;
-    if (name === 'autotask_execute_tool') {
-      const inner = r.params?.arguments?.tool;
-      if (isWriteTool(inner)) return inner;
-    } else if (isWriteTool(name)) {
-      return name;
+    const tool = targetTool(r);
+    if (tool === RAW_REQUEST) return `blocked: ${RAW_REQUEST}`;
+    if (TOOL_ALLOWLIST.size && (!TOOL_ALLOWLIST.has(name) || !TOOL_ALLOWLIST.has(tool))) {
+      return `not allow-listed: ${tool}`;
+    }
+    if (isWriteTool(tool) && (CFG.readOnly || (CFG.requiredAppRole && !roles.includes(CFG.requiredAppRole)))) {
+      return `write not permitted: ${tool}`;
     }
   }
   return null;
@@ -606,18 +665,23 @@ function hostOf(req) {
   return req.headers.host || `127.0.0.1:${CFG.port}`;
 }
 
+// F8: configured PUBLIC_BASE_URL wins; fall back to the request Host.
+function baseUrl(req) {
+  return CFG.publicBase || `https://${hostOf(req)}`;
+}
+
 function send401Challenge(res, req) {
-  const metaUrl = `https://${hostOf(req)}/.well-known/oauth-protected-resource/mcp`;
+  const metaUrl = `${baseUrl(req)}/.well-known/oauth-protected-resource/mcp`;
   res.writeHead(401, {
     'Content-Type': 'application/json',
-    WWWAuthenticate: `Bearer resource_metadata="${metaUrl}"${CFG.requiredScope ? `, scope="${CFG.requiredScope}"` : ''}`,
+    'WWW-Authenticate': `Bearer resource_metadata="${metaUrl}"${CFG.requiredScope ? `, scope="${CFG.requiredScope}"` : ''}`,
   });
   res.end(JSON.stringify({ error: 'authentication required' }));
 }
 
 function protectedResourceMetadata(req) {
   return {
-    resource: `https://${hostOf(req)}/mcp`,
+    resource: `${baseUrl(req)}/mcp`,
     authorization_servers: [`https://login.microsoftonline.com/${CFG.tenantId}/v2.0`],
     scopes_supported: CFG.requiredScope
       ? [CFG.requiredScope, 'openid', 'profile', 'offline_access']
@@ -647,10 +711,18 @@ async function handleMcp(req, res) {
   if (!token) return send401Challenge(res, req);
 
   let upn;
+  let oid;
+  let claims;
   let resourceId;
   try {
-    ({ upn } = await validateToken(token));
-    resourceId = await resolveResourceId(upn);
+    claims = await validateToken(token);
+    ({ upn } = claims);
+    oid = claims.oid;
+    // F3: the token must carry the required app role (reads included).
+    if (CFG.requiredAppRole && !(claims.roles || []).includes(CFG.requiredAppRole)) {
+      throw httpError(403, `missing app role ${CFG.requiredAppRole}`);
+    }
+    resourceId = await resolveResourceId(upn, oid);
   } catch (err) {
     const status = err.status || 500;
     log(`auth failed: ${err.message}`);
@@ -682,18 +754,15 @@ async function handleMcp(req, res) {
     return respondDocsCall(res, rpc);
   }
 
-  const writeTool = writeToolInCall(rpc);
-  if (writeTool) {
-    log(`READ_ONLY: rejected write tool ${writeTool} for ${upn}`);
+  const decision = policyDecision(rpc, claims);
+  if (decision) {
+    log(`POLICY: rejected ${decision} for ${upn}`);
     res.writeHead(403, { 'Content-Type': 'application/json' });
     res.end(
       JSON.stringify({
         jsonrpc: '2.0',
-        id: null,
-        error: {
-          code: -32003,
-          message: `Read-only mode: ${writeTool} is a write operation and is not enabled for this deployment yet.`,
-        },
+        id: rpc?.id ?? null,
+        error: { code: -32003, message: decision },
       })
     );
     return;
@@ -708,6 +777,9 @@ async function handleMcp(req, res) {
     'x-impersonation-resource-id': sanitizeHeaderValue(resourceId),
     'x-gateway-s2s': s2sHeader(),
   };
+  // F11: forward MCP session/protocol headers when present.
+  if (req.headers['mcp-session-id']) upstreamHeaders['mcp-session-id'] = req.headers['mcp-session-id'];
+  if (req.headers['mcp-protocol-version']) upstreamHeaders['mcp-protocol-version'] = req.headers['mcp-protocol-version'];
 
   const started = Date.now();
   let upstream;
@@ -733,7 +805,11 @@ async function handleMcp(req, res) {
   const headers = Object.fromEntries(upstream.headers.entries());
   if (merged !== null) delete headers['content-length'];
   res.writeHead(upstream.status, headers);
-  log(`${req.method} /mcp user=${upn} resource=${resourceId} → ${upstream.status} (${Date.now() - started}ms)`);
+  logCall({
+    method: req.method, oid, upn, resourceId,
+    tool: rpc?.method === 'tools/call' ? targetTool(rpc) : (rpc?.method || req.method),
+    status: upstream.status, durationMs: Date.now() - started,
+  });
 
   if (merged !== null) {
     res.end(merged);
