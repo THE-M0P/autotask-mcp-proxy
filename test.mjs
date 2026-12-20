@@ -411,6 +411,7 @@ check('F2: readOnly defaults to true when unset', CFG.readOnly, true);
   r = call(EXEC_WRITE, 'autotask_create_ticket');
   check('rewrite: write runner + write tool renamed', [rewriteSplitExecute(r).reason, r.params.name], [null, EXEC_TOOL]);
   check('rewrite: direct upstream runner rejected', rewriteSplitExecute(call(EXEC_TOOL, 'autotask_search_tickets')).reason, `call ${EXEC_READ} or ${EXEC_WRITE}, not ${EXEC_TOOL}`);
+  check('rewrite: missing toolName gets a clear reason', rewriteSplitExecute({ method: 'tools/call', params: { name: EXEC_READ, arguments: {} } }).reason, `${EXEC_READ} needs toolName`);
   check('rewrite: ordinary tool untouched', rewriteSplitExecute({ method: 'tools/call', params: { name: 'autotask_docs_search' } }), { reason: null, changed: false });
   check('rewrite: non-call untouched', rewriteSplitExecute({ method: 'tools/list' }), { reason: null, changed: false });
   check('rewrite: null safe', rewriteSplitExecute(null), { reason: null, changed: false });

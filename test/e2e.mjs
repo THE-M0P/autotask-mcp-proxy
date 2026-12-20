@@ -56,6 +56,10 @@ const proxy = spawn(process.execPath, ['--import', STUB, PROXY], {
 });
 let logs = ''; proxy.stdout.on('data', (d) => (logs += d)); proxy.stderr.on('data', (d) => (logs += d));
 for (let i = 0; i < 50 && !logs.includes('listening'); i++) await new Promise((r) => setTimeout(r, 100));
+if (!logs.includes('listening')) {
+  console.log(`proxy did not start:\n${logs}`);
+  proxy.kill(); upstream.close(); process.exit(1);
+}
 
 const base = `http://127.0.0.1:${port}`;
 async function mcp(rpc, { tok = token(), headers = {} } = {}) {

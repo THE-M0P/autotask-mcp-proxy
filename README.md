@@ -211,7 +211,7 @@ Both are renamed back to `autotask_execute_tool` before forwarding, and the
 `Mcp-Name` header is rewritten to match (the upstream SDK rejects a mismatch).
 The upstream runner itself is never advertised and is rejected if called. Every
 other tool gets `readOnlyHint` from the same classifier as the write gate. This
-keeps the tool list at 7, inside Microsoft's guidance that response quality
+keeps the tool list at 6 (7 with writes on), inside Microsoft's guidance that response quality
 "might degrade if more than 10 functions or tools are included".
 
 ## Security model
@@ -342,7 +342,7 @@ Operational notes:
 Three dependency-free suites, all run with plain `node` (no test framework):
 
 ```bash
-node test.mjs                # proxy: 142 assertions (tool gating incl. readOnlyHint,
+node test.mjs                # proxy: 143 assertions (tool gating incl. readOnlyHint,
                              #        docs search/get, tools/list merge, override
                              #        normalisation, placeholder-secret detection,
                              #        loopback bind, header sanitisation, cache cap,

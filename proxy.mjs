@@ -496,6 +496,7 @@ export function rewriteSplitExecute(rpc) {
     r.params.name = EXEC_TOOL;
     changed = true;
     const target = targetTool(r);
+    if (target === '__missing__') return { reason: `${name} needs toolName`, changed };
     if (name === EXEC_READ && isWriteTool(target)) return { reason: `${target} changes data: call it with ${EXEC_WRITE}`, changed };
   }
   return { reason: null, changed };
