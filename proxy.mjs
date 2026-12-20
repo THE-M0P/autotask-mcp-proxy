@@ -250,15 +250,22 @@ async function validateToken(token) {
   // Fail closed: when a tenant is configured, tid and iss MUST be present and match.
   if (CFG.tenantId) {
     if (!claims.tid || claims.tid !== CFG.tenantId) throw httpError(401, 'wrong tenant');
-    const expectedIss = `https://login.microsoftonline.com/${CFG.tenantId}/v2.0`;
-    if (!claims.iss || claims.iss !== expectedIss) throw httpError(401, 'wrong issuer');
+    // Accept both the v2.0 issuer and the legacy v1 / bare-tenant forms so v1
+    // tokens (e.g. az CLI default) validate as well as v2 (Copilot) tokens.
+    const validIss = new Set([
+      `https://login.microsoftonline.com/${CFG.tenantId}/v2.0`,
+      `https://login.microsoftonline.com/${CFG.tenantId}/`,
+      `https://sts.windows.net/${CFG.tenantId}/`,
+    ]);
+    if (!claims.iss || !validIss.has(claims.iss)) throw httpError(401, 'wrong issuer');
   }
   const audiences = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
   if (CFG.audiences.length && !CFG.audiences.some((a) => audiences.includes(a))) throw httpError(401, 'wrong audience');
   // F3: only the configured client apps (Copilot token store / OAuth client) may call.
   if (CFG.allowedClientApps.length && !CFG.allowedClientApps.includes(claims.azp)) throw httpError(401, 'client not allowed');
   if (claims.idtyp === 'app') throw httpError(401, 'app-only token');
-  if (CFG.requiredScope && !String(claims.scope || '').split(' ').includes(CFG.requiredScope)) {
+  // Entra JWT access tokens use 'scp' (not 'scope') for delegated permissions.
+  if (CFG.requiredScope && !String(claims.scp || claims.scope || '').split(' ').includes(CFG.requiredScope)) {
     throw httpError(401, 'missing required scope');
   }
 
@@ -860,6 +867,24 @@ const server = createServer(async (req, res) => {
     ) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify(protectedResourceMetadata(req)));
+    }
+    if (url.pathname === '/.well-known/oauth-authorization-server') {
+      // RFC 8414 authorization-server metadata so Agents Toolkit's dcr/register
+      // resolves the resource to THIS app (not Microsoft Graph).
+      const aud = CFG.audiences[0] || '';
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({
+        issuer: `https://login.microsoftonline.com/${CFG.tenantId}/v2.0`,
+        authorization_endpoint: `https://login.microsoftonline.com/${CFG.tenantId}/oauth2/v2.0/authorize`,
+        token_endpoint: `https://login.microsoftonline.com/${CFG.tenantId}/oauth2/v2.0/token`,
+        response_types_supported: ['code'],
+        grant_types_supported: ['authorization_code', 'refresh_token'],
+        scopes_supported: [
+          aud ? `api://${aud}/${CFG.requiredScope || 'Autotask.Access'}` : `Autotask.Access`,
+          'offline_access', 'openid', 'profile',
+        ],
+        code_challenge_methods_supported: ['S256'],
+      }));
     }
     if (url.pathname === '/mcp') {
       return await handleMcp(req, res);

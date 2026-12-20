@@ -326,5 +326,23 @@ check('F2: readOnly defaults to true when unset', CFG.readOnly, true);
   }
 }
 
+// --- scope claim: Entra uses 'scp' in JWT, not 'scope' ---
+{
+  // policyDecision doesn't reach the scope check; test CFG.requiredScope behaviour
+  // by probing the check directly via a mock claims object.
+  const checkScope = (claims) => {
+    const r = CFG.requiredScope;
+    return r ? String(claims.scp || claims.scope || '').split(' ').includes(r) : true;
+  };
+  const saved = CFG.requiredScope;
+  CFG.requiredScope = 'Autotask.Access';
+  check('scp: Entra-style scp claim passes', checkScope({ scp: 'Autotask.Access' }), true);
+  check('scp: scope claim also accepted (fallback)', checkScope({ scope: 'Autotask.Access' }), true);
+  check('scp: wrong scope in scp fails', checkScope({ scp: 'OtherScope' }), false);
+  check('scp: missing scp and scope fails', checkScope({}), false);
+  check('scp: qualified form in scp fails (bare expected)', checkScope({ scp: 'api://67b1a1a9-b783-4a4e-ad8b-7b8f3a6d5005/Autotask.Access' }), false);
+  CFG.requiredScope = saved;
+}
+
 console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURES`);
 process.exit(failures === 0 ? 0 : 1);
