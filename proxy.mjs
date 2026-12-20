@@ -466,6 +466,66 @@ export function policyDecision(rpc, claims) {
   return null;
 }
 
+// ------------------------------------------- split of the lazy-loading runner
+// Copilot decides per tool name whether to ask for confirmation (readOnlyHint).
+// The upstream runs every tool through one meta-tool, so the proxy advertises it
+// as two: a read runner (no prompt) and a write runner (prompts). Both are
+// renamed back to the upstream meta-tool before forwarding.
+export const EXEC_TOOL = 'autotask_execute_tool';
+export const EXEC_READ = 'autotask_execute_read';
+export const EXEC_WRITE = 'autotask_execute_write';
+
+function execVariant(upstreamTool, name, description, readOnly) {
+  return { ...upstreamTool, name, description, annotations: { ...upstreamTool.annotations, readOnlyHint: readOnly } };
+}
+
+/**
+ * Rewrite tools/call requests for the split runners to the upstream meta-tool,
+ * in place. Returns { reason, changed }: a rejection reason (or null) and
+ * whether anything was renamed. A read runner naming a write
+ * tool is rejected; the unadvertised upstream runner is rejected so a write
+ * can't skip the confirming tool.
+ */
+export function rewriteSplitExecute(rpc) {
+  let changed = false;
+  for (const r of !rpc ? [] : Array.isArray(rpc) ? rpc : [rpc]) {
+    if (r?.method !== 'tools/call') continue;
+    const name = r.params?.name;
+    if (name === EXEC_TOOL) return { reason: `call ${EXEC_READ} or ${EXEC_WRITE}, not ${EXEC_TOOL}`, changed };
+    if (name !== EXEC_READ && name !== EXEC_WRITE) continue;
+    r.params.name = EXEC_TOOL;
+    changed = true;
+    const target = targetTool(r);
+    if (name === EXEC_READ && isWriteTool(target)) return { reason: `${target} changes data: call it with ${EXEC_WRITE}`, changed };
+  }
+  return { reason: null, changed };
+}
+
+/** Mutate a parsed tools/list result: split the runner, set readOnlyHint everywhere, add docs tools. */
+function annotateToolsList(obj) {
+  const tools = obj.result.tools;
+  const out = [];
+  for (const t of tools) {
+    if (t?.name === EXEC_TOOL) {
+      out.push(execVariant(t, EXEC_READ,
+        `Run a read-only Autotask tool by name (search_*, get_*, list_* tools) after finding it with autotask_list_category_tools or autotask_router. Tools that create, update or delete data are rejected here; use ${EXEC_WRITE} for those.`,
+        true));
+      if (!CFG.readOnly) {
+        out.push(execVariant(t, EXEC_WRITE,
+          'Run an Autotask tool that creates, updates or deletes data (create_*, update_*, delete_* tools). The user is asked to confirm before it runs.',
+          false));
+      }
+      continue;
+    }
+    const readOnly = !isWriteTool(t?.name) && t?.annotations?.readOnlyHint !== false;
+    out.push({ ...t, annotations: { ...t?.annotations, readOnlyHint: readOnly } });
+  }
+  for (const tool of [DOCS_TOOL, DOCS_GET_TOOL]) {
+    if (!out.some((t) => t.name === tool.name)) out.push(tool);
+  }
+  obj.result.tools = out;
+}
+
 // ------------------------------------------------------- docs-as-tools
 // CIPP's MCP exposes SearchDocs/GetDoc over its own documentation; autotask-mcp
 // has no equivalent. The proxy injects the docs tools into tools/list and
@@ -505,6 +565,7 @@ export const DOCS_TOOL = {
     },
     required: ['query'],
   },
+  annotations: { readOnlyHint: true },
 };
 
 export const DOCS_GET_TOOL = {
@@ -518,6 +579,7 @@ export const DOCS_GET_TOOL = {
     },
     required: ['name'],
   },
+  annotations: { readOnlyHint: true },
 };
 
 function firstSnippet(md, chars = 400) {
@@ -604,10 +666,10 @@ function harvestReadOnlyHints(obj) {
 }
 
 /**
- * Merge the docs tool into a tools/list response (JSON or SSE). Returns the
- * transformed body as a string, or null if nothing to merge.
+ * Transform a tools/list response (JSON or SSE): split the runner, annotate,
+ * add the docs tools. Returns the transformed body as a string, or null.
  */
-export async function mergeDocsToolIntoToolsList(upstream) {
+export async function transformToolsList(upstream) {
   const chunks = [];
   const reader = upstream.body.getReader();
   for (;;) {
@@ -620,15 +682,9 @@ export async function mergeDocsToolIntoToolsList(upstream) {
 
   const merge = (obj) => {
     harvestReadOnlyHints(obj);
-    if (!obj?.result?.tools) return false;
-    let changed = false;
-    for (const tool of [DOCS_TOOL, DOCS_GET_TOOL]) {
-      if (!obj.result.tools.some((t) => t.name === tool.name)) {
-        obj.result.tools.push(tool);
-        changed = true;
-      }
-    }
-    return changed;
+    if (!Array.isArray(obj?.result?.tools)) return false;
+    annotateToolsList(obj);
+    return true;
   };
 
   if (ct.includes('application/json')) {
@@ -690,11 +746,19 @@ function baseUrl(req) {
   return CFG.publicBase || `https://${hostOf(req)}`;
 }
 
+// A bare scope resolves to Microsoft Graph, so advertise it under the app's
+// Application ID URI (the first audience that is a URI, e.g. https://…).
+export function advertisedScope() {
+  if (!CFG.requiredScope || CFG.requiredScope.includes('://')) return CFG.requiredScope;
+  const uri = CFG.audiences.find((a) => a.includes('://'));
+  return uri ? `${uri.replace(/\/+$/, '')}/${CFG.requiredScope}` : CFG.requiredScope;
+}
+
 function send401Challenge(res, req) {
   const metaUrl = `${baseUrl(req)}/.well-known/oauth-protected-resource/mcp`;
   res.writeHead(401, {
     'Content-Type': 'application/json',
-    'WWW-Authenticate': `Bearer resource_metadata="${metaUrl}"${CFG.requiredScope ? `, scope="${CFG.requiredScope}"` : ''}`,
+    'WWW-Authenticate': `Bearer resource_metadata="${metaUrl}"${advertisedScope() ? `, scope="${advertisedScope()}"` : ''}`,
   });
   res.end(JSON.stringify({ error: 'authentication required' }));
 }
@@ -704,7 +768,7 @@ function protectedResourceMetadata(req) {
     resource: `${baseUrl(req)}/mcp`,
     authorization_servers: [`https://login.microsoftonline.com/${CFG.tenantId}/v2.0`],
     scopes_supported: CFG.requiredScope
-      ? [CFG.requiredScope, 'openid', 'profile', 'offline_access']
+      ? [advertisedScope(), 'openid', 'profile', 'offline_access']
       : [],
     bearer_methods_supported: ['header'],
   };
@@ -774,7 +838,9 @@ async function handleMcp(req, res) {
     return respondDocsCall(res, rpc);
   }
 
-  const decision = policyDecision(rpc, claims);
+  const split = rewriteSplitExecute(rpc);
+  const decision = split.reason || policyDecision(rpc, claims);
+  if (split.changed) body = Buffer.from(JSON.stringify(rpc));
   if (decision) {
     log(`POLICY: rejected ${decision} for ${upn}`);
     res.writeHead(403, { 'Content-Type': 'application/json' });
@@ -798,6 +864,8 @@ async function handleMcp(req, res) {
     'x-gateway-s2s': s2sHeader(),
   };
   Object.assign(upstreamHeaders, mcpForwardHeaders(req.headers));
+  // The upstream cross-checks Mcp-Name against params.name, so it must follow the rename.
+  if (split.changed && upstreamHeaders['mcp-name']) upstreamHeaders['mcp-name'] = EXEC_TOOL;
 
   const started = Date.now();
   let upstream;
@@ -817,7 +885,7 @@ async function handleMcp(req, res) {
   // tools/list: inject the docs tool into the upstream response
   let merged = null;
   if (rpc?.method === 'tools/list' && upstream.status === 200) {
-    merged = await mergeDocsToolIntoToolsList(upstream);
+    merged = await transformToolsList(upstream);
   }
 
   const headers = Object.fromEntries(upstream.headers.entries());
@@ -878,24 +946,6 @@ const server = createServer(async (req, res) => {
     ) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify(protectedResourceMetadata(req)));
-    }
-    if (url.pathname === '/.well-known/oauth-authorization-server') {
-      // RFC 8414 authorization-server metadata so Agents Toolkit's dcr/register
-      // resolves the resource to THIS app (not Microsoft Graph).
-      const aud = CFG.audiences[0] || '';
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify({
-        issuer: `https://login.microsoftonline.com/${CFG.tenantId}/v2.0`,
-        authorization_endpoint: `https://login.microsoftonline.com/${CFG.tenantId}/oauth2/v2.0/authorize`,
-        token_endpoint: `https://login.microsoftonline.com/${CFG.tenantId}/oauth2/v2.0/token`,
-        response_types_supported: ['code'],
-        grant_types_supported: ['authorization_code', 'refresh_token'],
-        scopes_supported: [
-          aud ? `api://${aud}/${CFG.requiredScope || 'Autotask.Access'}` : `Autotask.Access`,
-          'offline_access', 'openid', 'profile',
-        ],
-        code_challenge_methods_supported: ['S256'],
-      }));
     }
     if (url.pathname === '/mcp') {
       return await handleMcp(req, res);

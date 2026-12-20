@@ -96,9 +96,10 @@ Then point **MCP Inspector** at it (the same tool used to prove CIPP worked):
 2. Transport: Streamable HTTP, URL `http://127.0.0.1:8090/mcp`
 3. **No token** → you should see the 401 challenge (proves the OAuth metadata path)
 4. **With a valid token** for `AUDIENCE` + `REQUIRED_SCOPE` → `tools/list`
-   returns the 4 lazy-loading meta-tools **plus the 2 injected docs tools**
-   (`autotask_docs_search`, `autotask_docs_get`), and `tools/call` on
-   `autotask_list_categories` returns live Autotask data attributed to the
+   returns the lazy-loading meta-tools (with `autotask_execute_tool` split into
+   `autotask_execute_read`, plus `autotask_execute_write` when writes are on)
+   **plus the 2 injected docs tools** (`autotask_docs_search`,
+   `autotask_docs_get`), and `tools/call` on `autotask_list_categories` returns live Autotask data attributed to the
    token's user (check the proxy log: `user=… resource=… → 200`)
 
 ### Minting a test token
@@ -188,11 +189,30 @@ up new files (search quality itself needs no restart).
 `search_*` / `get_*` / `list_*` tools work, and write tools (`create_*`,
 `update_*`, `delete_*`, `autotask_raw_request`) are rejected with a clear
 JSON-RPC error — including writes smuggled through the lazy-loading meta-tool
-(`autotask_execute_tool` with a write `tool` argument). The gate trusts the
+(`autotask_execute_tool` with a write `toolName` argument). The gate trusts the
 upstream's own `annotations.readOnlyHint` classification when present
 (harvested from `tools/list`), and falls back to prefix heuristics as the
 fail-safe. Flip to `READ_ONLY=false` for pilot phase 2 (writes: notes, time
 entries).
+
+### Confirmation prompts (read vs write runner)
+
+Microsoft 365 Copilot decides per tool name whether to ask the user before a
+call, from the tool's `annotations.readOnlyHint` in `tools/list`. The upstream
+runs every tool through one meta-tool, so the proxy advertises it as two:
+
+- `autotask_execute_read` — `readOnlyHint: true`, no prompt. A write tool named
+  through it is rejected (`… changes data: call it with autotask_execute_write`).
+- `autotask_execute_write` — `readOnlyHint: false`, Copilot asks first. Only
+  advertised when `READ_ONLY=false`; the write gate and `REQUIRED_APP_ROLE`
+  still apply.
+
+Both are renamed back to `autotask_execute_tool` before forwarding, and the
+`Mcp-Name` header is rewritten to match (the upstream SDK rejects a mismatch).
+The upstream runner itself is never advertised and is rejected if called. Every
+other tool gets `readOnlyHint` from the same classifier as the write gate. This
+keeps the tool list at 7, inside Microsoft's guidance that response quality
+"might degrade if more than 10 functions or tools are included".
 
 ## Security model
 
@@ -319,22 +339,24 @@ Operational notes:
 
 ## Tests
 
-Two dependency-free suites, both run with plain `node` (no test framework):
+Three dependency-free suites, all run with plain `node` (no test framework):
 
 ```bash
-node test.mjs                # proxy: 90 assertions (tool gating incl. readOnlyHint,
+node test.mjs                # proxy: 142 assertions (tool gating incl. readOnlyHint,
                              #        docs search/get, tools/list merge, override
                              #        normalisation, placeholder-secret detection,
                              #        loopback bind, header sanitisation, cache cap,
-                             #        in-flight dedup, active-resource filter)
+                             #        in-flight dedup, active-resource filter,
+                             #        read/write runner split, mcp-* forwarding)
+node test/e2e.mjs            # wire path: real proxy process, RS256 tokens signed
+                             #        with a throwaway key (JWKS stubbed), fake
+                             #        upstream recording what it receives
 node test/scrape.test.mjs    # scraper: 30 assertions (both Autotask HTML layouts,
                              #        field/type detection, with regression fixtures)
 ```
 
-The one thing these can't cover is the full wire path (real token →
-`tools/call` → JSON-RPC response through the proxy) — that needs a live
-Autotask + Entra and is exercised in the pilot (see the plan doc's security
-tests).
+What these can't cover is a real Entra token and live Autotask data — that is
+exercised in the pilot (see the plan doc's security tests).
 
 ## Known limitations (low risk, documented)
 

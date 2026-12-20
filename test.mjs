@@ -1,6 +1,6 @@
 // Unit tests for the read-only tool gating. Run: node test.mjs
 process.env.READ_ONLY = 'true'; // must be set before proxy.mjs is evaluated
-const { isWriteTool, writeToolInCall, searchDocs, mergeDocsToolIntoToolsList, DOCS_TOOL, DOCS_GET_TOOL, getDoc, isPlaceholder, readOnlyHints, sanitizeHeaderValue, isLoopbackBindHost, resolveBindHost, resolveResourceId, resourceCache, cacheSet, MAX_CACHE_ENTRIES, CFG, targetTool, policyDecision, TOOL_ALLOWLIST, mcpForwardHeaders } = await import('./proxy.mjs');
+const { isWriteTool, writeToolInCall, searchDocs, transformToolsList, DOCS_TOOL, DOCS_GET_TOOL, getDoc, isPlaceholder, readOnlyHints, sanitizeHeaderValue, isLoopbackBindHost, resolveBindHost, resolveResourceId, resourceCache, cacheSet, MAX_CACHE_ENTRIES, CFG, targetTool, policyDecision, TOOL_ALLOWLIST, mcpForwardHeaders, rewriteSplitExecute, EXEC_TOOL, EXEC_READ, EXEC_WRITE, advertisedScope } = await import('./proxy.mjs');
 
 let failures = 0;
 function check(label, actual, expected) {
@@ -140,24 +140,24 @@ function fakeUpstream(ct, bodyStr) {
 const jsonList = JSON.stringify({
   jsonrpc: '2.0', id: 1, result: { tools: [{ name: 'autotask_search_tickets' }] },
 });
-const mergedJson = JSON.parse(await mergeDocsToolIntoToolsList(fakeUpstream('application/json', jsonList)));
+const mergedJson = JSON.parse(await transformToolsList(fakeUpstream('application/json', jsonList)));
 check('merge: JSON tools/list gains search tool', mergedJson.result.tools.some((t) => t.name === 'autotask_docs_search'), true);
 check('merge: JSON tools/list gains get tool', mergedJson.result.tools.some((t) => t.name === 'autotask_docs_get'), true);
 check('merge: original tools preserved', mergedJson.result.tools.some((t) => t.name === 'autotask_search_tickets'), true);
 
 const sseList = 'event: message\ndata: ' + jsonList + '\n\n';
-const mergedSse = await mergeDocsToolIntoToolsList(fakeUpstream('text/event-stream', sseList));
+const mergedSse = await transformToolsList(fakeUpstream('text/event-stream', sseList));
 check('merge: SSE tools/list gains search tool', mergedSse.includes('autotask_docs_search'), true);
 check('merge: SSE tools/list gains get tool', mergedSse.includes('autotask_docs_get'), true);
 
-const other = await mergeDocsToolIntoToolsList(fakeUpstream('application/json', '{"jsonrpc":"2.0","id":1,"result":{}}'));
+const other = await transformToolsList(fakeUpstream('application/json', '{"jsonrpc":"2.0","id":1,"result":{}}'));
 check('merge: non-tools/list passes through (null)', other, null);
 
 // --- merge harvests the upstream's readOnlyHint annotations ---
 {
   const hinted = 'autotask_hinted_read';
   const hintedList = JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: [{ name: hinted, annotations: { readOnlyHint: true } }] } });
-  await mergeDocsToolIntoToolsList(fakeUpstream('application/json', hintedList));
+  await transformToolsList(fakeUpstream('application/json', hintedList));
   check('merge: readOnlyHint harvested into the gate', readOnlyHints.has(hinted), true);
   check('gate: harvested hint tool is a read', isWriteTool(hinted), false);
   readOnlyHints.delete(hinted);
@@ -364,6 +364,82 @@ check('F2: readOnly defaults to true when unset', CFG.readOnly, true);
   const longUri = 'resource://' + 'a'.repeat(1000);
   check('mcp hdr: long Mcp-Name (URI) not truncated at 256', mcpForwardHeaders({ 'mcp-name': longUri })['mcp-name'], longUri);
   check('mcp hdr: empty input safe', mcpForwardHeaders(undefined), {});
+}
+
+// --- split runner: tools/list advertises read/write runners with readOnlyHint ---
+{
+  const upstreamList = JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: [
+    { name: 'autotask_list_categories', inputSchema: { type: 'object' } },
+    { name: 'autotask_list_category_tools', inputSchema: { type: 'object' } },
+    { name: 'autotask_router', inputSchema: { type: 'object' } },
+    { name: EXEC_TOOL, description: 'Execute any Autotask tool by name.', inputSchema: { type: 'object', properties: { toolName: { type: 'string' } }, required: ['toolName'] } },
+    { name: 'autotask_create_ticket', inputSchema: { type: 'object' } },
+    { name: 'autotask_search_odd', annotations: { readOnlyHint: false }, inputSchema: { type: 'object' } },
+  ] } });
+  const byName = (list) => Object.fromEntries(list.result.tools.map((t) => [t.name, t]));
+  const saved = CFG.readOnly;
+
+  CFG.readOnly = true;
+  const ro = byName(JSON.parse(await transformToolsList(fakeUpstream('application/json', upstreamList))));
+  check('split: upstream runner not advertised', EXEC_TOOL in ro, false);
+  check('split: read runner advertised read-only', ro[EXEC_READ]?.annotations?.readOnlyHint, true);
+  check('split: read runner keeps upstream inputSchema', ro[EXEC_READ]?.inputSchema?.required, ['toolName']);
+  check('split: write runner hidden while READ_ONLY', EXEC_WRITE in ro, false);
+  check('split: menu tools marked read-only', ['autotask_list_categories', 'autotask_list_category_tools', 'autotask_router'].map((n) => ro[n].annotations.readOnlyHint), [true, true, true]);
+  check('split: docs tools marked read-only', [ro.autotask_docs_search.annotations.readOnlyHint, ro.autotask_docs_get.annotations.readOnlyHint], [true, true]);
+  check('split: write tool marked not read-only', ro.autotask_create_ticket.annotations.readOnlyHint, false);
+  check('split: upstream readOnlyHint:false wins over read-looking name', ro.autotask_search_odd.annotations.readOnlyHint, false);
+
+  CFG.readOnly = false;
+  const rw = byName(JSON.parse(await transformToolsList(fakeUpstream('application/json', upstreamList))));
+  check('split: write runner advertised when writes on', rw[EXEC_WRITE]?.annotations?.readOnlyHint, false);
+  check('split: read runner still advertised when writes on', rw[EXEC_READ]?.annotations?.readOnlyHint, true);
+
+  const sse = await transformToolsList(fakeUpstream('text/event-stream', 'event: message\ndata: ' + upstreamList + '\n\n'));
+  check('split: SSE tools/list also split', sse.includes(EXEC_READ) && !sse.includes(`"name":"${EXEC_TOOL}"`), true);
+  CFG.readOnly = saved;
+}
+
+// --- split runner: tools/call rewritten back to the upstream runner ---
+{
+  const call = (name, toolName) => ({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: { toolName, arguments: {} } } });
+  let r = call(EXEC_READ, 'autotask_search_tickets');
+  check('rewrite: read runner + read tool passes', rewriteSplitExecute(r), { reason: null, changed: true });
+  check('rewrite: read runner renamed to upstream runner', r.params.name, EXEC_TOOL);
+  r = call(EXEC_READ, 'autotask_create_ticket');
+  check('rewrite: read runner + write tool rejected', rewriteSplitExecute(r).reason, `autotask_create_ticket changes data: call it with ${EXEC_WRITE}`);
+  r = call(EXEC_WRITE, 'autotask_create_ticket');
+  check('rewrite: write runner + write tool renamed', [rewriteSplitExecute(r).reason, r.params.name], [null, EXEC_TOOL]);
+  check('rewrite: direct upstream runner rejected', rewriteSplitExecute(call(EXEC_TOOL, 'autotask_search_tickets')).reason, `call ${EXEC_READ} or ${EXEC_WRITE}, not ${EXEC_TOOL}`);
+  check('rewrite: ordinary tool untouched', rewriteSplitExecute({ method: 'tools/call', params: { name: 'autotask_docs_search' } }), { reason: null, changed: false });
+  check('rewrite: non-call untouched', rewriteSplitExecute({ method: 'tools/list' }), { reason: null, changed: false });
+  check('rewrite: null safe', rewriteSplitExecute(null), { reason: null, changed: false });
+  const batch = [call(EXEC_READ, 'autotask_search_tickets'), call(EXEC_READ, 'autotask_delete_ticket_charge')];
+  check('rewrite: write smuggled in a batch via read runner rejected', rewriteSplitExecute(batch).reason, `autotask_delete_ticket_charge changes data: call it with ${EXEC_WRITE}`);
+
+  const saved = CFG.readOnly;
+  CFG.readOnly = true;
+  r = call(EXEC_WRITE, 'autotask_create_ticket');
+  rewriteSplitExecute(r);
+  check('rewrite: write runner still blocked by READ_ONLY policy', policyDecision(r, { roles: [] }), 'write not permitted: autotask_create_ticket');
+  CFG.readOnly = saved;
+}
+
+// --- advertised scope is qualified with the Application ID URI ---
+{
+  const [savedScope, savedAud] = [CFG.requiredScope, CFG.audiences];
+  CFG.requiredScope = 'Autotask.Access';
+  CFG.audiences = ['67b1a1a9-b783-4a4e-ad8b-7b8f3a6d5005', 'https://autotask.conceptdata.com.au'];
+  check('scope: qualified with the https audience', advertisedScope(), 'https://autotask.conceptdata.com.au/Autotask.Access');
+  CFG.audiences = ['67b1a1a9-b783-4a4e-ad8b-7b8f3a6d5005'];
+  check('scope: bare when no URI audience', advertisedScope(), 'Autotask.Access');
+  CFG.audiences = ['https://example.com/'];
+  check('scope: trailing slash not doubled', advertisedScope(), 'https://example.com/Autotask.Access');
+  CFG.requiredScope = 'api://x/Autotask.Access';
+  check('scope: already-qualified left alone', advertisedScope(), 'api://x/Autotask.Access');
+  CFG.requiredScope = '';
+  check('scope: empty stays empty', advertisedScope(), '');
+  [CFG.requiredScope, CFG.audiences] = [savedScope, savedAud];
 }
 
 console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURES`);

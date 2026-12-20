@@ -1,0 +1,120 @@
+// End-to-end: real proxy process, real RS256 tokens (test key), fake upstream recording requests.
+// Run: node test/e2e.mjs
+import { spawn } from 'node:child_process';
+import { createServer } from 'node:http';
+import { generateKeyPairSync, createSign } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+
+const PROXY = fileURLToPath(new URL('../proxy.mjs', import.meta.url));
+const STUB = fileURLToPath(new URL('./stub-jwks.mjs', import.meta.url));
+const TENANT = '11111111-2222-3333-4444-555555555555';
+const AUD = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'e2e-key', use: 'sig', alg: 'RS256' };
+
+let failures = 0;
+const check = (label, actual, expected) => {
+  const ok = JSON.stringify(actual) === JSON.stringify(expected);
+  if (!ok) failures++;
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${label}  (got ${JSON.stringify(actual)}, want ${JSON.stringify(expected)})`);
+};
+const b64u = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+function token(over = {}) {
+  const now = Math.floor(Date.now() / 1000);
+  const claims = { iss: `https://login.microsoftonline.com/${TENANT}/v2.0`, aud: AUD, tid: TENANT, exp: now + 600, nbf: now - 10,
+    scp: 'Autotask.Access', roles: ['Autotask.User'], upn: 'tech@example.com', oid: 'oid-e2e', ver: '2.0', ...over };
+  const h = b64u({ alg: 'RS256', kid: 'e2e-key', typ: 'JWT' }), p = b64u(claims);
+  return `${h}.${p}.${createSign('RSA-SHA256').update(`${h}.${p}`).sign(privateKey).toString('base64url')}`;
+}
+
+// fake upstream
+let seen = [];
+const upstream = createServer(async (req, res) => {
+  const chunks = []; for await (const c of req) chunks.push(c);
+  const body = Buffer.concat(chunks).toString('utf8');
+  const rpc = body ? JSON.parse(body) : null;
+  seen.push({ headers: req.headers, rpc });
+  res.writeHead(200, { 'content-type': 'application/json' });
+  if (rpc?.method === 'tools/list') {
+    return res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { tools: [
+      { name: 'autotask_list_categories', inputSchema: { type: 'object' } },
+      { name: 'autotask_execute_tool', inputSchema: { type: 'object', properties: { toolName: { type: 'string' } }, required: ['toolName'] } },
+    ] } }));
+  }
+  res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc?.id ?? null, result: { content: [{ type: 'text', text: 'ok' }] } }));
+});
+await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+
+const port = 18000 + Math.floor(Math.random() * 1000);
+const proxy = spawn(process.execPath, ['--import', STUB, PROXY], {
+  env: { ...process.env, E2E_JWKS: JSON.stringify({ keys: [jwk] }), PORT: String(port), HOST: '127.0.0.1',
+    UPSTREAM_URL: `http://127.0.0.1:${upstream.address().port}`, S2S_SECRET: 'e2e0f3a9c1d7b2e48a6f9c3d1b7e2a4c',
+    TENANT_ID: TENANT, AUDIENCE: `${AUD},https://e2e.example`, REQUIRED_SCOPE: 'Autotask.Access', REQUIRED_APP_ROLE: 'Autotask.User',
+    READ_ONLY: 'true', AUTOTASK_USERNAME: 'u@x', AUTOTASK_SECRET: 's', AUTOTASK_INTEGRATION_CODE: 'c',
+    OVERRIDE_MAP: '{"tech@example.com":42}', LOG_FORMAT: 'json' },
+  stdio: ['ignore', 'pipe', 'pipe'],
+});
+let logs = ''; proxy.stdout.on('data', (d) => (logs += d)); proxy.stderr.on('data', (d) => (logs += d));
+for (let i = 0; i < 50 && !logs.includes('listening'); i++) await new Promise((r) => setTimeout(r, 100));
+
+const base = `http://127.0.0.1:${port}`;
+async function mcp(rpc, { tok = token(), headers = {} } = {}) {
+  seen = [];
+  const r = await fetch(`${base}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream',
+    authorization: `Bearer ${tok}`, 'mcp-protocol-version': '2026-07-28', ...headers }, body: JSON.stringify(rpc) });
+  return { status: r.status, body: await r.json().catch(() => null) };
+}
+const call = (name, toolName) => ({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name, arguments: { toolName, arguments: { searchTerm: 'acme' } } } });
+
+try {
+  // tools/list over HTTP
+  let r = await mcp({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, { headers: { 'mcp-method': 'tools/list' } });
+  const names = r.body.result.tools.map((t) => t.name);
+  check('list: 200', r.status, 200);
+  check('list: runner split, write runner hidden (READ_ONLY)', [names.includes('autotask_execute_read'), names.includes('autotask_execute_tool'), names.includes('autotask_execute_write')], [true, false, false]);
+  check('list: every tool annotated read-only', r.body.result.tools.every((t) => t.annotations?.readOnlyHint === true), true);
+  check('list: Mcp-Method forwarded', seen[0]?.headers['mcp-method'], 'tools/list');
+
+  // read through the read runner
+  r = await mcp(call('autotask_execute_read', 'autotask_search_tickets'), { headers: { 'mcp-method': 'tools/call', 'mcp-name': 'autotask_execute_read' } });
+  check('read: 200', r.status, 200);
+  check('read: upstream got the upstream runner name', seen[0]?.rpc?.params?.name, 'autotask_execute_tool');
+  check('read: inner tool and args preserved', seen[0]?.rpc?.params?.arguments, { toolName: 'autotask_search_tickets', arguments: { searchTerm: 'acme' } });
+  check('read: Mcp-Name rewritten to match body', seen[0]?.headers['mcp-name'], 'autotask_execute_tool');
+  check('read: Mcp-Method forwarded', seen[0]?.headers['mcp-method'], 'tools/call');
+  check('read: impersonation header from override', seen[0]?.headers['x-impersonation-resource-id'], '42');
+  check('read: content-length matches rewritten body', Number(seen[0]?.headers['content-length']), Buffer.byteLength(JSON.stringify(seen[0]?.rpc)));
+
+  // write smuggled through the read runner
+  r = await mcp(call('autotask_execute_read', 'autotask_create_ticket'), { headers: { 'mcp-method': 'tools/call', 'mcp-name': 'autotask_execute_read' } });
+  check('smuggle: 403', r.status, 403);
+  check('smuggle: upstream never called', seen.length, 0);
+
+  // write runner while READ_ONLY
+  r = await mcp(call('autotask_execute_write', 'autotask_create_ticket'));
+  check('write runner under READ_ONLY: 403 write not permitted', [r.status, r.body?.error?.message], [403, 'write not permitted: autotask_create_ticket']);
+
+  // direct upstream runner
+  r = await mcp(call('autotask_execute_tool', 'autotask_search_tickets'));
+  check('direct upstream runner: 403', r.status, 403);
+
+  // token checks (validateToken path, untested by unit tests)
+  check('token: scp claim accepted', (await mcp({ jsonrpc: '2.0', id: 2, method: 'tools/list' })).status, 200);
+  check('token: missing scope → 401', (await mcp({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, { tok: token({ scp: undefined }) })).status, 401);
+  check('token: https audience accepted', (await mcp({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, { tok: token({ aud: 'https://e2e.example' }) })).status, 200);
+  check('token: wrong audience → 401', (await mcp({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, { tok: token({ aud: 'other' }) })).status, 401);
+  check('token: missing app role → 403', (await mcp({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, { tok: token({ roles: [] }) })).status, 403);
+
+  // metadata
+  const ch = await fetch(`${base}/mcp`, { method: 'POST', body: '{}' });
+  check('401 challenge advertises qualified scope', /scope="https:\/\/e2e\.example\/Autotask\.Access"/.test(ch.headers.get('www-authenticate') || ''), true);
+  const meta = await (await fetch(`${base}/.well-known/oauth-protected-resource`)).json();
+  check('metadata advertises qualified scope', meta.scopes_supported[0], 'https://e2e.example/Autotask.Access');
+  check('dead authorization-server endpoint gone', (await fetch(`${base}/.well-known/oauth-authorization-server`)).status, 404);
+  check('startup log shows both audiences', logs.includes(`audience: ${AUD}, https://e2e.example`), true);
+} finally {
+  proxy.kill(); upstream.close();
+}
+if (failures) console.log(logs);
+console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURES`);
+process.exit(failures ? 1 : 0);
