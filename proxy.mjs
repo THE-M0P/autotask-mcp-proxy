@@ -660,6 +660,19 @@ export function sanitizeHeaderValue(value, maxLen = 256) {
   return String(value ?? '').replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, maxLen);
 }
 
+// Forward every inbound mcp-* header (Mcp-Session-Id, MCP-Protocol-Version, and the
+// 2026-07-28 Mcp-Method / Mcp-Name the upstream SDK requires on modern requests).
+// Mcp-Name can mirror a resource URI, so allow more than the default cap.
+export function mcpForwardHeaders(reqHeaders) {
+  const out = {};
+  for (const [name, value] of Object.entries(reqHeaders || {})) {
+    if (!name.toLowerCase().startsWith('mcp-') || value === undefined) continue;
+    const v = sanitizeHeaderValue(Array.isArray(value) ? value.join(', ') : value, 4096);
+    if (v) out[name.toLowerCase()] = v;
+  }
+  return out;
+}
+
 // ------------------------------------------------------------------- S2S
 function s2sHeader() {
   const t = Math.floor(Date.now() / 1000);
@@ -784,9 +797,7 @@ async function handleMcp(req, res) {
     'x-impersonation-resource-id': sanitizeHeaderValue(resourceId),
     'x-gateway-s2s': s2sHeader(),
   };
-  // F11: forward MCP session/protocol headers when present.
-  if (req.headers['mcp-session-id']) upstreamHeaders['mcp-session-id'] = req.headers['mcp-session-id'];
-  if (req.headers['mcp-protocol-version']) upstreamHeaders['mcp-protocol-version'] = req.headers['mcp-protocol-version'];
+  Object.assign(upstreamHeaders, mcpForwardHeaders(req.headers));
 
   const started = Date.now();
   let upstream;
@@ -909,7 +920,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     log(`Autotask MCP identity proxy listening on ${bindHost}:${CFG.port}`);
     log(`upstream: ${CFG.upstream}`);
     log(`tenant: ${CFG.tenantId || '(unset — tokens not tenant-checked)'}`);
-    log(`audience: ${CFG.audience || '(unset — tokens not audience-checked)'}`);
+    log(`audience: ${CFG.audiences.join(', ') || '(unset — tokens not audience-checked)'}`);
     log(`required scope: ${CFG.requiredScope || '(unset — any scope accepted)'}`);
     log(`read-only: ${CFG.readOnly ? 'ON (write tools rejected)' : 'off (full surface)'}`);
     if (!CFG.s2sSecret) log('WARNING: S2S_SECRET not set — autotask-mcp will reject requests');

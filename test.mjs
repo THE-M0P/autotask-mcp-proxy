@@ -1,6 +1,6 @@
 // Unit tests for the read-only tool gating. Run: node test.mjs
 process.env.READ_ONLY = 'true'; // must be set before proxy.mjs is evaluated
-const { isWriteTool, writeToolInCall, searchDocs, mergeDocsToolIntoToolsList, DOCS_TOOL, DOCS_GET_TOOL, getDoc, isPlaceholder, readOnlyHints, sanitizeHeaderValue, isLoopbackBindHost, resolveBindHost, resolveResourceId, resourceCache, cacheSet, MAX_CACHE_ENTRIES, CFG, targetTool, policyDecision, TOOL_ALLOWLIST } = await import('./proxy.mjs');
+const { isWriteTool, writeToolInCall, searchDocs, mergeDocsToolIntoToolsList, DOCS_TOOL, DOCS_GET_TOOL, getDoc, isPlaceholder, readOnlyHints, sanitizeHeaderValue, isLoopbackBindHost, resolveBindHost, resolveResourceId, resourceCache, cacheSet, MAX_CACHE_ENTRIES, CFG, targetTool, policyDecision, TOOL_ALLOWLIST, mcpForwardHeaders } = await import('./proxy.mjs');
 
 let failures = 0;
 function check(label, actual, expected) {
@@ -342,6 +342,28 @@ check('F2: readOnly defaults to true when unset', CFG.readOnly, true);
   check('scp: missing scp and scope fails', checkScope({}), false);
   check('scp: qualified form in scp fails (bare expected)', checkScope({ scp: 'api://67b1a1a9-b783-4a4e-ad8b-7b8f3a6d5005/Autotask.Access' }), false);
   CFG.requiredScope = saved;
+}
+
+// --- MCP 2026-07-28 standard headers are forwarded upstream ---
+{
+  const fwd = mcpForwardHeaders({
+    'mcp-method': 'server/discover',
+    'mcp-name': 'autotask_search_tickets',
+    'mcp-protocol-version': '2026-07-28',
+    'mcp-session-id': 'abc',
+    authorization: 'Bearer secret',
+    'x-api-key': 'attacker',
+    'x-impersonation-resource-id': '1',
+    host: 'evil',
+  });
+  check('mcp hdr: Mcp-Method forwarded', fwd['mcp-method'], 'server/discover');
+  check('mcp hdr: Mcp-Name forwarded', fwd['mcp-name'], 'autotask_search_tickets');
+  check('mcp hdr: protocol version + session forwarded', [fwd['mcp-protocol-version'], fwd['mcp-session-id']], ['2026-07-28', 'abc']);
+  check('mcp hdr: only mcp-* headers pass', Object.keys(fwd).sort(), ['mcp-method', 'mcp-name', 'mcp-protocol-version', 'mcp-session-id']);
+  check('mcp hdr: control chars stripped', mcpForwardHeaders({ 'mcp-method': 'tools/call\r\nx-api-key: x' })['mcp-method'], 'tools/callx-api-key: x');
+  const longUri = 'resource://' + 'a'.repeat(1000);
+  check('mcp hdr: long Mcp-Name (URI) not truncated at 256', mcpForwardHeaders({ 'mcp-name': longUri })['mcp-name'], longUri);
+  check('mcp hdr: empty input safe', mcpForwardHeaders(undefined), {});
 }
 
 console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURES`);
