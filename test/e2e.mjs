@@ -22,7 +22,7 @@ const b64u = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
 function token(over = {}) {
   const now = Math.floor(Date.now() / 1000);
   const claims = { iss: `https://login.microsoftonline.com/${TENANT}/v2.0`, aud: AUD, tid: TENANT, exp: now + 600, nbf: now - 10,
-    scp: 'Autotask.Access', roles: ['Autotask.User'], upn: 'tech@example.com', oid: 'oid-e2e', ver: '2.0', ...over };
+    scp: 'Autotask.Access', roles: ['Autotask.User'], upn: 'tech@example.com', oid: 'oid-e2e', azp: 'client-e2e', ver: '2.0', ...over };
   const h = b64u({ alg: 'RS256', kid: 'e2e-key', typ: 'JWT' }), p = b64u(claims);
   return `${h}.${p}.${createSign('RSA-SHA256').update(`${h}.${p}`).sign(privateKey).toString('base64url')}`;
 }
@@ -91,21 +91,28 @@ try {
 
   // write smuggled through the read runner
   r = await mcp(call('autotask_execute_read', 'autotask_create_ticket'), { headers: { 'mcp-method': 'tools/call', 'mcp-name': 'autotask_execute_read' } });
-  check('smuggle: 403', r.status, 403);
+  check('smuggle: refused as a tool error with the read-only message', [r.status, r.body?.result?.isError, r.body?.result?.content?.[0]?.text],
+    [200, true, 'Refused by the Autotask gateway: read-only pilot: autotask_create_ticket changes data, and writes are turned off']);
   check('smuggle: upstream never called', seen.length, 0);
 
   // write runner while READ_ONLY
   r = await mcp(call('autotask_execute_write', 'autotask_create_ticket'));
-  check('write runner under READ_ONLY: 403 write not permitted', [r.status, r.body?.error?.message], [403, 'write not permitted: autotask_create_ticket']);
+  check('write runner under READ_ONLY: refused, upstream not called', [r.body?.result?.isError, /read-only pilot/.test(r.body?.result?.content?.[0]?.text), seen.length], [true, true, 0]);
 
   // direct upstream runner
   r = await mcp(call('autotask_execute_tool', 'autotask_search_tickets'));
-  check('direct upstream runner: 403', r.status, 403);
+  check('direct upstream runner: refused, upstream not called', [r.body?.result?.isError, seen.length], [true, 0]);
+  const audit = logs.split('\n').filter((l) => l.includes('"outcome":"blocked"')).map((l) => JSON.parse(l.slice(l.indexOf('{'))));
+  check('audit: blocked calls logged as JSON with oid, tool, outcome', audit.map((a) => [a.oid, a.tool, a.outcome]).slice(0, 2),
+    [['oid-e2e', 'autotask_create_ticket', 'blocked'], ['oid-e2e', 'autotask_create_ticket', 'blocked']]);
+  check('audit: alert text line kept', logs.includes('POLICY: rejected read-only pilot: autotask_create_ticket'), true);
+  check('audit: azp logged on forwarded calls', /"azp":"client-e2e".*"outcome":"forwarded"/.test(logs), true);
 
   // token checks (validateToken path, untested by unit tests)
   check('token: scp claim accepted', (await mcp({ jsonrpc: '2.0', id: 2, method: 'tools/list' })).status, 200);
   check('token: missing scope → 401', (await mcp({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, { tok: token({ scp: undefined }) })).status, 401);
   check('token: https audience accepted', (await mcp({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, { tok: token({ aud: 'https://e2e.example' }) })).status, 200);
+  check('token: v1 issuer rejected', (await mcp({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, { tok: token({ iss: `https://sts.windows.net/${TENANT}/` }) })).status, 401);
   check('token: wrong audience → 401', (await mcp({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, { tok: token({ aud: 'other' }) })).status, 401);
   check('token: missing app role → 403', (await mcp({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, { tok: token({ roles: [] }) })).status, 403);
 

@@ -187,9 +187,14 @@ up new files (search quality itself needs no restart).
 
 `READ_ONLY=true` (the default) gives the CIPP-style read-only surface:
 `search_*` / `get_*` / `list_*` tools work, and write tools (`create_*`,
-`update_*`, `delete_*`, `autotask_raw_request`) are rejected with a clear
-JSON-RPC error — including writes smuggled through the lazy-loading meta-tool
-(`autotask_execute_tool` with a write `toolName` argument). The gate trusts the
+`update_*`, `delete_*`, `autotask_raw_request`) are refused with a read-only
+message — including writes smuggled through the lazy-loading meta-tool
+(`autotask_execute_tool` with a write `toolName` argument). A refused
+`tools/call` is answered as a tool result with `isError: true` (the MCP way to
+report a business-logic failure, so the model can read the reason and tell the
+user); the upstream is never called. Each refusal logs the
+`POLICY: rejected …` line the alert matches, plus a JSON audit record with
+`outcome: "blocked"`, `oid`, `azp`, tool and reason. The gate trusts the
 upstream's own `annotations.readOnlyHint` classification when present
 (harvested from `tools/list`), and falls back to prefix heuristics as the
 fail-safe. Flip to `READ_ONLY=false` for pilot phase 2 (writes: notes, time
@@ -202,7 +207,8 @@ call, from the tool's `annotations.readOnlyHint` in `tools/list`. The upstream
 runs every tool through one meta-tool, so the proxy advertises it as two:
 
 - `autotask_execute_read` — `readOnlyHint: true`, no prompt. A write tool named
-  through it is rejected (`… changes data: call it with autotask_execute_write`).
+  through it is refused: with the read-only message while `READ_ONLY=true`,
+  otherwise `… changes data: call it with autotask_execute_write`.
 - `autotask_execute_write` — `readOnlyHint: false`, Copilot asks first. Only
   advertised when `READ_ONLY=false`; the write gate and `REQUIRED_APP_ROLE`
   still apply.
@@ -342,7 +348,7 @@ Operational notes:
 Three dependency-free suites, all run with plain `node` (no test framework):
 
 ```bash
-node test.mjs                # proxy: 143 assertions (tool gating incl. readOnlyHint,
+node test.mjs                # proxy: 148 assertions (tool gating incl. readOnlyHint,
                              #        docs search/get, tools/list merge, override
                              #        normalisation, placeholder-secret detection,
                              #        loopback bind, header sanitisation, cache cap,

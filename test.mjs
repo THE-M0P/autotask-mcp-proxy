@@ -1,6 +1,6 @@
 // Unit tests for the read-only tool gating. Run: node test.mjs
 process.env.READ_ONLY = 'true'; // must be set before proxy.mjs is evaluated
-const { isWriteTool, writeToolInCall, searchDocs, transformToolsList, DOCS_TOOL, DOCS_GET_TOOL, getDoc, isPlaceholder, readOnlyHints, sanitizeHeaderValue, isLoopbackBindHost, resolveBindHost, resolveResourceId, resourceCache, cacheSet, MAX_CACHE_ENTRIES, CFG, targetTool, policyDecision, TOOL_ALLOWLIST, mcpForwardHeaders, rewriteSplitExecute, EXEC_TOOL, EXEC_READ, EXEC_WRITE, advertisedScope } = await import('./proxy.mjs');
+const { isWriteTool, writeToolInCall, searchDocs, transformToolsList, DOCS_TOOL, DOCS_GET_TOOL, getDoc, isPlaceholder, readOnlyHints, sanitizeHeaderValue, isLoopbackBindHost, resolveBindHost, resolveResourceId, resourceCache, cacheSet, MAX_CACHE_ENTRIES, CFG, targetTool, policyDecision, TOOL_ALLOWLIST, mcpForwardHeaders, rewriteSplitExecute, EXEC_TOOL, EXEC_READ, EXEC_WRITE, advertisedScope, readOnlyRefusal, refusalBody } = await import('./proxy.mjs');
 
 let failures = 0;
 function check(label, actual, expected) {
@@ -406,24 +406,40 @@ check('F2: readOnly defaults to true when unset', CFG.readOnly, true);
   let r = call(EXEC_READ, 'autotask_search_tickets');
   check('rewrite: read runner + read tool passes', rewriteSplitExecute(r), { reason: null, changed: true });
   check('rewrite: read runner renamed to upstream runner', r.params.name, EXEC_TOOL);
+  const savedMode = CFG.readOnly;
+  CFG.readOnly = true;
   r = call(EXEC_READ, 'autotask_create_ticket');
-  check('rewrite: read runner + write tool rejected', rewriteSplitExecute(r).reason, `autotask_create_ticket changes data: call it with ${EXEC_WRITE}`);
+  check('rewrite: READ_ONLY: write via read runner gets the read-only message', rewriteSplitExecute(r).reason, 'read-only pilot: autotask_create_ticket changes data, and writes are turned off');
+  check('rewrite: READ_ONLY: direct runner points only at the read runner', rewriteSplitExecute(call(EXEC_TOOL, 'autotask_search_tickets')).reason, `call ${EXEC_READ}, not ${EXEC_TOOL}`);
+  CFG.readOnly = false;
+  r = call(EXEC_READ, 'autotask_create_ticket');
+  check('rewrite: writes on: write via read runner points at the write runner', rewriteSplitExecute(r).reason, `autotask_create_ticket changes data: call it with ${EXEC_WRITE}`);
   r = call(EXEC_WRITE, 'autotask_create_ticket');
   check('rewrite: write runner + write tool renamed', [rewriteSplitExecute(r).reason, r.params.name], [null, EXEC_TOOL]);
-  check('rewrite: direct upstream runner rejected', rewriteSplitExecute(call(EXEC_TOOL, 'autotask_search_tickets')).reason, `call ${EXEC_READ} or ${EXEC_WRITE}, not ${EXEC_TOOL}`);
+  check('rewrite: writes on: direct upstream runner rejected', rewriteSplitExecute(call(EXEC_TOOL, 'autotask_search_tickets')).reason, `call ${EXEC_READ} or ${EXEC_WRITE}, not ${EXEC_TOOL}`);
   check('rewrite: missing toolName gets a clear reason', rewriteSplitExecute({ method: 'tools/call', params: { name: EXEC_READ, arguments: {} } }).reason, `${EXEC_READ} needs toolName`);
   check('rewrite: ordinary tool untouched', rewriteSplitExecute({ method: 'tools/call', params: { name: 'autotask_docs_search' } }), { reason: null, changed: false });
   check('rewrite: non-call untouched', rewriteSplitExecute({ method: 'tools/list' }), { reason: null, changed: false });
   check('rewrite: null safe', rewriteSplitExecute(null), { reason: null, changed: false });
   const batch = [call(EXEC_READ, 'autotask_search_tickets'), call(EXEC_READ, 'autotask_delete_ticket_charge')];
   check('rewrite: write smuggled in a batch via read runner rejected', rewriteSplitExecute(batch).reason, `autotask_delete_ticket_charge changes data: call it with ${EXEC_WRITE}`);
+  CFG.readOnly = savedMode;
 
   const saved = CFG.readOnly;
   CFG.readOnly = true;
   r = call(EXEC_WRITE, 'autotask_create_ticket');
   rewriteSplitExecute(r);
-  check('rewrite: write runner still blocked by READ_ONLY policy', policyDecision(r, { roles: [] }), 'write not permitted: autotask_create_ticket');
+  check('rewrite: write runner still blocked by READ_ONLY policy', policyDecision(r, { roles: [] }), readOnlyRefusal('autotask_create_ticket'));
   CFG.readOnly = saved;
+}
+
+// --- refusals: a tool result with isError for a single tools/call, JSON-RPC error otherwise ---
+{
+  const one = refusalBody({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'x' } }, 'nope');
+  check('refusal: single call → 200', one.status, 200);
+  check('refusal: single call → isError tool result with the reason', one.body, { jsonrpc: '2.0', id: 9, result: { content: [{ type: 'text', text: 'Refused by the Autotask gateway: nope' }], isError: true } });
+  const batch = refusalBody([{ id: 1, method: 'tools/call' }], 'nope');
+  check('refusal: batch → 403 JSON-RPC error, null id', [batch.status, batch.body.id, batch.body.error.code], [403, null, -32003]);
 }
 
 // --- advertised scope is qualified with the Application ID URI ---

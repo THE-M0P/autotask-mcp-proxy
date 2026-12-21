@@ -72,8 +72,9 @@ const log = (...a) => console.log(new Date().toISOString(), ...a);
 function logCall(e) {
   if (CFG.logFormat === 'json') {
     log(JSON.stringify({
-      time: new Date().toISOString(), oid: e.oid, upn: e.upn, resourceId: e.resourceId,
-      tool: e.tool, status: e.status, durationMs: e.durationMs,
+      time: new Date().toISOString(), oid: e.oid, upn: e.upn, azp: e.azp, resourceId: e.resourceId,
+      tool: e.tool, outcome: e.outcome || 'forwarded', status: e.status, durationMs: e.durationMs,
+      ...(e.reason && { reason: e.reason }),
     }));
   } else {
     log(`${e.method} /mcp user=${e.upn} resource=${e.resourceId} → ${e.status} (${e.durationMs}ms)`);
@@ -250,14 +251,10 @@ async function validateToken(token) {
   // Fail closed: when a tenant is configured, tid and iss MUST be present and match.
   if (CFG.tenantId) {
     if (!claims.tid || claims.tid !== CFG.tenantId) throw httpError(401, 'wrong tenant');
-    // Accept both the v2.0 issuer and the legacy v1 / bare-tenant forms so v1
-    // tokens (e.g. az CLI default) validate as well as v2 (Copilot) tokens.
-    const validIss = new Set([
-      `https://login.microsoftonline.com/${CFG.tenantId}/v2.0`,
-      `https://login.microsoftonline.com/${CFG.tenantId}/`,
-      `https://sts.windows.net/${CFG.tenantId}/`,
-    ]);
-    if (!claims.iss || !validIss.has(claims.iss)) throw httpError(401, 'wrong issuer');
+    // v2 only: the resource app sets requestedAccessTokenVersion 2, and Entra issues
+    // the version the resource requests whichever endpoint the client used.
+    const expectedIss = `https://login.microsoftonline.com/${CFG.tenantId}/v2.0`;
+    if (!claims.iss || claims.iss !== expectedIss) throw httpError(401, 'wrong issuer');
   }
   const audiences = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
   if (CFG.audiences.length && !CFG.audiences.some((a) => audiences.includes(a))) throw httpError(401, 'wrong audience');
@@ -448,6 +445,8 @@ export function writeToolInCall(rpc) {
  * Full gateway policy (F1/F3/F5): raw_request always blocked, allow-list enforced,
  * and writes need read-only-off plus the writer role. Returns a reason or null.
  */
+export const readOnlyRefusal = (tool) => `read-only pilot: ${tool} changes data, and writes are turned off`;
+
 export function policyDecision(rpc, claims) {
   if (!rpc) return null;
   const roles = claims?.roles || [];
@@ -459,7 +458,8 @@ export function policyDecision(rpc, claims) {
     if (TOOL_ALLOWLIST.size && (!TOOL_ALLOWLIST.has(name) || !TOOL_ALLOWLIST.has(tool))) {
       return `not allow-listed: ${tool}`;
     }
-    if (isWriteTool(tool) && (CFG.readOnly || (CFG.requiredAppRole && !roles.includes(CFG.requiredAppRole)))) {
+    if (isWriteTool(tool) && CFG.readOnly) return readOnlyRefusal(tool);
+    if (isWriteTool(tool) && CFG.requiredAppRole && !roles.includes(CFG.requiredAppRole)) {
       return `write not permitted: ${tool}`;
     }
   }
@@ -491,13 +491,18 @@ export function rewriteSplitExecute(rpc) {
   for (const r of !rpc ? [] : Array.isArray(rpc) ? rpc : [rpc]) {
     if (r?.method !== 'tools/call') continue;
     const name = r.params?.name;
-    if (name === EXEC_TOOL) return { reason: `call ${EXEC_READ} or ${EXEC_WRITE}, not ${EXEC_TOOL}`, changed };
+    if (name === EXEC_TOOL) {
+      const use = CFG.readOnly ? EXEC_READ : `${EXEC_READ} or ${EXEC_WRITE}`;
+      return { reason: `call ${use}, not ${EXEC_TOOL}`, changed };
+    }
     if (name !== EXEC_READ && name !== EXEC_WRITE) continue;
     r.params.name = EXEC_TOOL;
     changed = true;
     const target = targetTool(r);
     if (target === '__missing__') return { reason: `${name} needs toolName`, changed };
-    if (name === EXEC_READ && isWriteTool(target)) return { reason: `${target} changes data: call it with ${EXEC_WRITE}`, changed };
+    if (name === EXEC_READ && isWriteTool(target)) {
+      return { reason: CFG.readOnly ? readOnlyRefusal(target) : `${target} changes data: call it with ${EXEC_WRITE}`, changed };
+    }
   }
   return { reason: null, changed };
 }
@@ -788,6 +793,26 @@ async function readBody(req) {
   return Buffer.concat(chunks);
 }
 
+/**
+ * Refuse a tools/call. MCP reports business-logic failures as a tool result with
+ * isError: true, so the model can read the reason and tell the user; an HTTP
+ * 403 means bad scopes or permissions to an MCP client. A batch, which has no
+ * single tool result, keeps the JSON-RPC error.
+ */
+export function refusalBody(rpc, decision) {
+  if (!Array.isArray(rpc) && rpc?.method === 'tools/call') {
+    return { status: 200, body: { jsonrpc: '2.0', id: rpc.id ?? null,
+      result: { content: [{ type: 'text', text: `Refused by the Autotask gateway: ${decision}` }], isError: true } } };
+  }
+  return { status: 403, body: { jsonrpc: '2.0', id: Array.isArray(rpc) ? null : rpc?.id ?? null, error: { code: -32003, message: decision } } };
+}
+
+function sendRefusal(res, rpc, decision) {
+  const { status, body } = refusalBody(rpc, decision);
+  res.writeHead(status, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify(body));
+}
+
 async function handleMcp(req, res) {
   const auth = req.headers.authorization || '';
   // RFC 7235: the auth-scheme is case-insensitive (Bearer / bearer / BEARER)
@@ -844,15 +869,11 @@ async function handleMcp(req, res) {
   if (split.changed) body = Buffer.from(JSON.stringify(rpc));
   if (decision) {
     log(`POLICY: rejected ${decision} for ${upn}`);
-    res.writeHead(403, { 'Content-Type': 'application/json' });
-    res.end(
-      JSON.stringify({
-        jsonrpc: '2.0',
-        id: rpc?.id ?? null,
-        error: { code: -32003, message: decision },
-      })
-    );
-    return;
+    logCall({
+      method: req.method, oid, upn, azp: claims.azp, resourceId, outcome: 'blocked',
+      tool: Array.isArray(rpc) ? 'batch' : targetTool(rpc), status: 200, durationMs: 0, reason: decision,
+    });
+    return sendRefusal(res, rpc, decision);
   }
 
   const upstreamHeaders = {
@@ -893,7 +914,7 @@ async function handleMcp(req, res) {
   if (merged !== null) delete headers['content-length'];
   res.writeHead(upstream.status, headers);
   logCall({
-    method: req.method, oid, upn, resourceId,
+    method: req.method, oid, upn, azp: claims.azp, resourceId,
     tool: rpc?.method === 'tools/call' ? targetTool(rpc) : (rpc?.method || req.method),
     status: upstream.status, durationMs: Date.now() - started,
   });
