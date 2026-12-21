@@ -121,7 +121,7 @@ See `.env.example`. The important ones:
 | `TENANT_ID` | your organisation's Entra tenant (token tenant/issuer check) |
 | `AUDIENCE` | accepted token `aud` values, comma-separated (client ID and/or Entra-SSO URI) |
 | `REQUIRED_SCOPE` | delegated scope that registration exposes (e.g. `autotask_access`) |
-| `REQUIRED_APP_ROLE` | app role the token must carry (reads included); empty = not enforced |
+| `REQUIRED_APP_ROLE` | app roles the token must carry at least one of (reads included), comma-separated. `Autotask.User,Autotask.Writer` lets a writer in without also holding the user role. Empty = not enforced |
 | `WRITE_APP_ROLE` | app role a write also needs once `READ_ONLY=false` (e.g. `Autotask.Writer`); callers without it don't see `autotask_execute_write` and are refused. Empty = `REQUIRED_APP_ROLE` gates writes too |
 | `ALLOWED_CLIENT_APPS` | client apps (`azp`) allowed to call, comma-separated; empty = not enforced |
 | `EXACT_EMAIL_MATCH_ONLY` | `true` (default) = exact email match only; `false` also accepts a single loose match |
@@ -212,7 +212,7 @@ runs every tool through one meta-tool, so the proxy advertises it as two:
   otherwise `… changes data: call it with autotask_execute_write`.
 - `autotask_execute_write` — `readOnlyHint: false`, Copilot asks first. Only
   advertised when `READ_ONLY=false`, and only to callers whose token carries
-  `WRITE_APP_ROLE` (else `REQUIRED_APP_ROLE`); the same check refuses the call.
+  `WRITE_APP_ROLE` (else one of `REQUIRED_APP_ROLE`'s roles); the same check refuses the call.
 
 Both are renamed back to `autotask_execute_tool` before forwarding, and the
 `Mcp-Name` header is rewritten to match (the upstream SDK rejects a mismatch).
@@ -349,7 +349,7 @@ Operational notes:
 Three dependency-free suites, all run with plain `node` (no test framework):
 
 ```bash
-node test.mjs                # proxy: 159 assertions (tool gating incl. readOnlyHint,
+node test.mjs                # proxy: 162 assertions (tool gating incl. readOnlyHint,
                              #        docs search/get, tools/list merge, override
                              #        normalisation, placeholder-secret detection,
                              #        loopback bind, header sanitisation, cache cap,

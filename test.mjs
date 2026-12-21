@@ -1,6 +1,6 @@
 // Unit tests for the read-only tool gating. Run: node test.mjs
 process.env.READ_ONLY = 'true'; // must be set before proxy.mjs is evaluated
-const { isWriteTool, writeToolInCall, searchDocs, transformToolsList, DOCS_TOOL, DOCS_GET_TOOL, getDoc, isPlaceholder, readOnlyHints, sanitizeHeaderValue, isLoopbackBindHost, resolveBindHost, resolveResourceId, resourceCache, cacheSet, MAX_CACHE_ENTRIES, CFG, targetTool, policyDecision, TOOL_ALLOWLIST, mcpForwardHeaders, rewriteSplitExecute, EXEC_TOOL, EXEC_READ, EXEC_WRITE, advertisedScope, readOnlyRefusal, refusalBody, canWrite } = await import('./proxy.mjs');
+const { isWriteTool, writeToolInCall, searchDocs, transformToolsList, DOCS_TOOL, DOCS_GET_TOOL, getDoc, isPlaceholder, readOnlyHints, sanitizeHeaderValue, isLoopbackBindHost, resolveBindHost, resolveResourceId, resourceCache, cacheSet, MAX_CACHE_ENTRIES, CFG, targetTool, policyDecision, TOOL_ALLOWLIST, mcpForwardHeaders, rewriteSplitExecute, EXEC_TOOL, EXEC_READ, EXEC_WRITE, advertisedScope, readOnlyRefusal, refusalBody, canWrite, hasRequiredRole } = await import('./proxy.mjs');
 
 let failures = 0;
 function check(label, actual, expected) {
@@ -274,10 +274,10 @@ check('F2: readOnly defaults to true when unset', CFG.readOnly, true);
   const w = { method: 'tools/call', params: { name: 'autotask_create_ticket' } };
   const savedReadOnly = CFG.readOnly;
   CFG.readOnly = false;
-  CFG.requiredAppRole = 'Autotask.Writer';
+  CFG.requiredAppRoles = ['Autotask.Writer'];
   check('policy: write without role rejected', policyDecision(w, { roles: [] }), 'write not permitted: autotask_create_ticket needs the Autotask.Writer role');
   check('policy: write with role passes', policyDecision(w, { roles: ['Autotask.Writer'] }), null);
-  CFG.requiredAppRole = '';
+  CFG.requiredAppRoles = [];
   CFG.readOnly = savedReadOnly;
 }
 
@@ -461,8 +461,8 @@ check('F2: readOnly defaults to true when unset', CFG.readOnly, true);
 
 // --- WRITE_APP_ROLE: writes need their own role; non-writers never see the write runner ---
 {
-  const saved = [CFG.readOnly, CFG.requiredAppRole, CFG.writeAppRole];
-  [CFG.readOnly, CFG.requiredAppRole, CFG.writeAppRole] = [false, 'Autotask.User', 'Autotask.Writer'];
+  const saved = [CFG.readOnly, CFG.requiredAppRoles, CFG.writeAppRole];
+  [CFG.readOnly, CFG.requiredAppRoles, CFG.writeAppRole] = [false, ['Autotask.User'], 'Autotask.Writer'];
   const reader = { roles: ['Autotask.User'] };
   const writer = { roles: ['Autotask.User', 'Autotask.Writer'] };
   const w = { method: 'tools/call', params: { name: 'autotask_create_ticket_note' } };
@@ -489,7 +489,16 @@ check('F2: readOnly defaults to true when unset', CFG.readOnly, true);
 
   CFG.writeAppRole = '';
   check('writer role: unset falls back to REQUIRED_APP_ROLE', [canWrite(reader), canWrite({ roles: [] })], [true, false]);
-  [CFG.readOnly, CFG.requiredAppRole, CFG.writeAppRole] = saved;
+  // REQUIRED_APP_ROLE as a list: a writer alone gets in, and can still write
+  CFG.writeAppRole = 'Autotask.Writer';
+  CFG.requiredAppRoles = ['Autotask.User', 'Autotask.Writer'];
+  const writerOnly = { roles: ['Autotask.Writer'] };
+  check('required roles: user only, writer only, both, neither',
+    [reader, writerOnly, writer, { roles: [] }, {}].map(hasRequiredRole), [true, true, true, false, false]);
+  check('required roles: writer only can write, user only cannot', [canWrite(writerOnly), canWrite(reader)], [true, false]);
+  CFG.requiredAppRoles = [];
+  check('required roles: none configured lets any token in', hasRequiredRole({}), true);
+  [CFG.readOnly, CFG.requiredAppRoles, CFG.writeAppRole] = saved;
 }
 
 console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURES`);

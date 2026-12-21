@@ -160,6 +160,23 @@ try {
   } finally {
     rw.child.kill();
   }
+
+  // ---- REQUIRED_APP_ROLE as a list, as deployed: Writer alone is enough to get in
+  const any = await startProxy({ READ_ONLY: 'false', WRITE_APP_ROLE: 'Autotask.Writer', REQUIRED_APP_ROLE: 'Autotask.User,Autotask.Writer' });
+  try {
+    const at = `http://127.0.0.1:${any.port}`;
+    const writerOnly = token({ roles: ['Autotask.Writer'] });
+    let r = await mcp({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, { tok: writerOnly, at });
+    check('roles list: writer-only token gets in and sees the write runner', [r.status, r.body?.result?.tools?.some((t) => t.name === 'autotask_execute_write')], [200, true]);
+    r = await mcp(call('autotask_execute_write', 'autotask_create_ticket_note'),
+      { tok: writerOnly, at, headers: { 'mcp-method': 'tools/call', 'mcp-name': 'autotask_execute_write' } });
+    check('roles list: writer-only token can write', [r.status, seen[0]?.rpc?.params?.arguments?.toolName], [200, 'autotask_create_ticket_note']);
+    r = await mcp({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, { tok: token({ roles: [] }), at });
+    check('roles list: token with neither role refused, upstream not called', [r.status, seen.length], [403, 0]);
+    check('roles list: startup log names both roles', any.logs.includes('required role: Autotask.User or Autotask.Writer'), true);
+  } finally {
+    any.child.kill();
+  }
 } finally {
   proxy.kill(); upstream.close();
 }

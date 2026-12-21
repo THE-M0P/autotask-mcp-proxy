@@ -52,7 +52,9 @@ export const CFG = {
   // Bicep passes AUDIENCE as a comma-joined list (client id + Entra-SSO URI); accept any.
   audiences: (process.env.AUDIENCE || '').split(',').map((s) => s.trim()).filter(Boolean),
   requiredScope: process.env.REQUIRED_SCOPE || '', // e.g. "autotask_access"
-  requiredAppRole: process.env.REQUIRED_APP_ROLE || '', // e.g. "Autotask.User"
+  // App roles of which the token must carry at least one (reads included), comma-separated,
+  // e.g. "Autotask.User,Autotask.Writer" so a writer needn't also hold the user role. Empty = not enforced.
+  requiredAppRoles: (process.env.REQUIRED_APP_ROLE || '').split(',').map((s) => s.trim()).filter(Boolean),
   writeAppRole: process.env.WRITE_APP_ROLE || '', // e.g. "Autotask.Writer"; empty = REQUIRED_APP_ROLE gates writes too
   allowedClientApps: (process.env.ALLOWED_CLIENT_APPS || '').split(',').map((s) => s.trim()).filter(Boolean), // azp allow-list
   exactEmailOnly: (process.env.EXACT_EMAIL_MATCH_ONLY ?? 'true').toLowerCase() !== 'false', // F5: no loose single match
@@ -448,18 +450,21 @@ export function writeToolInCall(rpc) {
  */
 export const readOnlyRefusal = (tool) => `read-only pilot: ${tool} changes data, and writes are turned off`;
 
-/** The role a write needs: WRITE_APP_ROLE, else REQUIRED_APP_ROLE (empty = none). */
-const writeRole = () => CFG.writeAppRole || CFG.requiredAppRole;
+const hasAnyRole = (claims, roles) => !roles.length || roles.some((r) => (claims?.roles || []).includes(r));
+
+/** Whether the token carries one of REQUIRED_APP_ROLE's roles (true when none is configured). */
+export const hasRequiredRole = (claims) => hasAnyRole(claims, CFG.requiredAppRoles);
+
+/** The roles a write needs (any one): WRITE_APP_ROLE, else REQUIRED_APP_ROLE's (empty = none). */
+const writeRoles = () => (CFG.writeAppRole ? [CFG.writeAppRole] : CFG.requiredAppRoles);
 
 /** Whether this caller may write: READ_ONLY off and, when a write role is set, the token carries it. */
 export function canWrite(claims) {
-  if (CFG.readOnly) return false;
-  const role = writeRole();
-  return !role || (claims?.roles || []).includes(role);
+  return !CFG.readOnly && hasAnyRole(claims, writeRoles());
 }
 
 export function writeRefusal(tool) {
-  return CFG.readOnly ? readOnlyRefusal(tool) : `write not permitted: ${tool} needs the ${writeRole()} role`;
+  return CFG.readOnly ? readOnlyRefusal(tool) : `write not permitted: ${tool} needs the ${writeRoles().join(' or ')} role`;
 }
 
 export function policyDecision(rpc, claims) {
@@ -840,9 +845,9 @@ async function handleMcp(req, res) {
     claims = await validateToken(token);
     ({ upn } = claims);
     oid = claims.oid;
-    // F3: the token must carry the required app role (reads included).
-    if (CFG.requiredAppRole && !(claims.roles || []).includes(CFG.requiredAppRole)) {
-      throw httpError(403, `missing app role ${CFG.requiredAppRole}`);
+    // F3: the token must carry one of the required app roles (reads included).
+    if (!hasRequiredRole(claims)) {
+      throw httpError(403, `missing app role ${CFG.requiredAppRoles.join(' or ')}`);
     }
     resourceId = await resolveResourceId(upn, oid);
   } catch (err) {
@@ -1007,7 +1012,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     log(`audience: ${CFG.audiences.join(', ') || '(unset — tokens not audience-checked)'}`);
     log(`required scope: ${CFG.requiredScope || '(unset — any scope accepted)'}`);
     log(`read-only: ${CFG.readOnly ? 'ON (write tools rejected)' : 'off (full surface)'}`);
-    if (!CFG.readOnly) log(`write role: ${CFG.writeAppRole || CFG.requiredAppRole || '(none — any caller may write)'}`);
+    log(`required role: ${CFG.requiredAppRoles.join(' or ') || '(unset — any role accepted)'}`);
+    if (!CFG.readOnly) log(`write role: ${writeRoles().join(' or ') || '(none — any caller may write)'}`);
     if (!CFG.s2sSecret) log('WARNING: S2S_SECRET not set — autotask-mcp will reject requests');
     if (!CFG.atUsername) log('WARNING: AUTOTASK_USERNAME not set — resource lookups will fail');
   });
