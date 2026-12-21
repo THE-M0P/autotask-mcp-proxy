@@ -45,28 +45,39 @@ const upstream = createServer(async (req, res) => {
 });
 await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
 
-const port = 18000 + Math.floor(Math.random() * 1000);
-const proxy = spawn(process.execPath, ['--import', STUB, PROXY], {
-  env: { ...process.env, E2E_JWKS: JSON.stringify({ keys: [jwk] }), PORT: String(port), HOST: '127.0.0.1',
-    UPSTREAM_URL: `http://127.0.0.1:${upstream.address().port}`, S2S_SECRET: 'e2e0f3a9c1d7b2e48a6f9c3d1b7e2a4c',
-    TENANT_ID: TENANT, AUDIENCE: `${AUD},https://e2e.example`, REQUIRED_SCOPE: 'Autotask.Access', REQUIRED_APP_ROLE: 'Autotask.User',
-    READ_ONLY: 'true', AUTOTASK_USERNAME: 'u@x', AUTOTASK_SECRET: 's', AUTOTASK_INTEGRATION_CODE: 'c',
-    OVERRIDE_MAP: '{"tech@example.com":42}', LOG_FORMAT: 'json' },
-  stdio: ['ignore', 'pipe', 'pipe'],
-});
-let logs = ''; proxy.stdout.on('data', (d) => (logs += d)); proxy.stderr.on('data', (d) => (logs += d));
-for (let i = 0; i < 50 && !logs.includes('listening'); i++) await new Promise((r) => setTimeout(r, 100));
-if (!logs.includes('listening')) {
-  console.log(`proxy did not start:\n${logs}`);
-  proxy.kill(); upstream.close(); process.exit(1);
+async function startProxy(extraEnv = {}) {
+  const port = 18000 + Math.floor(Math.random() * 1000);
+  const child = spawn(process.execPath, ['--import', STUB, PROXY], {
+    env: { ...process.env, E2E_JWKS: JSON.stringify({ keys: [jwk] }), PORT: String(port), HOST: '127.0.0.1',
+      UPSTREAM_URL: `http://127.0.0.1:${upstream.address().port}`, S2S_SECRET: 'e2e0f3a9c1d7b2e48a6f9c3d1b7e2a4c',
+      TENANT_ID: TENANT, AUDIENCE: `${AUD},https://e2e.example`, REQUIRED_SCOPE: 'Autotask.Access', REQUIRED_APP_ROLE: 'Autotask.User',
+      READ_ONLY: 'true', AUTOTASK_USERNAME: 'u@x', AUTOTASK_SECRET: 's', AUTOTASK_INTEGRATION_CODE: 'c',
+      OVERRIDE_MAP: '{"tech@example.com":42}', LOG_FORMAT: 'json', ...extraEnv },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const out = { child, port, logs: '' };
+  child.stdout.on('data', (d) => (out.logs += d)); child.stderr.on('data', (d) => (out.logs += d));
+  for (let i = 0; i < 50 && !out.logs.includes('listening'); i++) await new Promise((r) => setTimeout(r, 100));
+  if (!out.logs.includes('listening')) {
+    console.log(`proxy did not start:\n${out.logs}`);
+    child.kill(); upstream.close(); process.exit(1);
+  }
+  return out;
 }
+const ro = await startProxy();
+const proxy = ro.child;
+const port = ro.port;
+let logs = '';
+const syncLogs = () => (logs = ro.logs);
 
 const base = `http://127.0.0.1:${port}`;
-async function mcp(rpc, { tok = token(), headers = {} } = {}) {
+async function mcp(rpc, { tok = token(), headers = {}, at = base } = {}) {
   seen = [];
-  const r = await fetch(`${base}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream',
+  const r = await fetch(`${at}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream',
     authorization: `Bearer ${tok}`, 'mcp-protocol-version': '2026-07-28', ...headers }, body: JSON.stringify(rpc) });
-  return { status: r.status, body: await r.json().catch(() => null) };
+  const out = { status: r.status, body: await r.json().catch(() => null) };
+  syncLogs();
+  return out;
 }
 const call = (name, toolName) => ({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name, arguments: { toolName, arguments: { searchTerm: 'acme' } } } });
 
@@ -122,7 +133,33 @@ try {
   const meta = await (await fetch(`${base}/.well-known/oauth-protected-resource`)).json();
   check('metadata advertises qualified scope', meta.scopes_supported[0], 'https://e2e.example/Autotask.Access');
   check('dead authorization-server endpoint gone', (await fetch(`${base}/.well-known/oauth-authorization-server`)).status, 404);
-  check('startup log shows both audiences', logs.includes(`audience: ${AUD}, https://e2e.example`), true);
+  check('startup log shows both audiences', ro.logs.includes(`audience: ${AUD}, https://e2e.example`), true);
+
+  // ---- writes on, gated by WRITE_APP_ROLE
+  const rw = await startProxy({ READ_ONLY: 'false', WRITE_APP_ROLE: 'Autotask.Writer' });
+  try {
+    const at = `http://127.0.0.1:${rw.port}`;
+    const writerTok = token({ roles: ['Autotask.User', 'Autotask.Writer'] });
+    const listNames = async (tok) => (await mcp({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, { tok, at })).body.result.tools.map((t) => t.name);
+    check('writes: reader does not see the write runner', (await listNames(token())).includes('autotask_execute_write'), false);
+    check('writes: writer sees the write runner', (await listNames(writerTok)).includes('autotask_execute_write'), true);
+
+    let r = await mcp(call('autotask_execute_write', 'autotask_create_ticket_note'),
+      { tok: writerTok, at, headers: { 'mcp-method': 'tools/call', 'mcp-name': 'autotask_execute_write' } });
+    check('writes: writer write forwarded as the upstream runner', [r.status, seen[0]?.rpc?.params?.name, seen[0]?.rpc?.params?.arguments?.toolName], [200, 'autotask_execute_tool', 'autotask_create_ticket_note']);
+    check('writes: Mcp-Name follows the rename', seen[0]?.headers['mcp-name'], 'autotask_execute_tool');
+    check('writes: impersonation header set on the write', seen[0]?.headers['x-impersonation-resource-id'], '42');
+
+    r = await mcp(call('autotask_execute_write', 'autotask_create_ticket_note'), { at });
+    check('writes: reader write refused, upstream not called', [r.body?.result?.isError, /needs the Autotask.Writer role/.test(r.body?.result?.content?.[0]?.text), seen.length], [true, true, 0]);
+    r = await mcp(call('autotask_execute_read', 'autotask_create_ticket_note'), { tok: writerTok, at });
+    check('writes: writer write via the read runner refused, upstream not called', [r.body?.result?.isError, seen.length], [true, 0]);
+    r = await mcp(call('autotask_execute_write', 'autotask_raw_request'), { tok: writerTok, at });
+    check('writes: raw_request still blocked for a writer', [r.body?.result?.isError, seen.length], [true, 0]);
+    check('writes: startup log names the write role', rw.logs.includes('write role: Autotask.Writer'), true);
+  } finally {
+    rw.child.kill();
+  }
 } finally {
   proxy.kill(); upstream.close();
 }

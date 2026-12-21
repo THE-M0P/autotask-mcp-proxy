@@ -1,6 +1,6 @@
 // Unit tests for the read-only tool gating. Run: node test.mjs
 process.env.READ_ONLY = 'true'; // must be set before proxy.mjs is evaluated
-const { isWriteTool, writeToolInCall, searchDocs, transformToolsList, DOCS_TOOL, DOCS_GET_TOOL, getDoc, isPlaceholder, readOnlyHints, sanitizeHeaderValue, isLoopbackBindHost, resolveBindHost, resolveResourceId, resourceCache, cacheSet, MAX_CACHE_ENTRIES, CFG, targetTool, policyDecision, TOOL_ALLOWLIST, mcpForwardHeaders, rewriteSplitExecute, EXEC_TOOL, EXEC_READ, EXEC_WRITE, advertisedScope, readOnlyRefusal, refusalBody } = await import('./proxy.mjs');
+const { isWriteTool, writeToolInCall, searchDocs, transformToolsList, DOCS_TOOL, DOCS_GET_TOOL, getDoc, isPlaceholder, readOnlyHints, sanitizeHeaderValue, isLoopbackBindHost, resolveBindHost, resolveResourceId, resourceCache, cacheSet, MAX_CACHE_ENTRIES, CFG, targetTool, policyDecision, TOOL_ALLOWLIST, mcpForwardHeaders, rewriteSplitExecute, EXEC_TOOL, EXEC_READ, EXEC_WRITE, advertisedScope, readOnlyRefusal, refusalBody, canWrite } = await import('./proxy.mjs');
 
 let failures = 0;
 function check(label, actual, expected) {
@@ -275,7 +275,7 @@ check('F2: readOnly defaults to true when unset', CFG.readOnly, true);
   const savedReadOnly = CFG.readOnly;
   CFG.readOnly = false;
   CFG.requiredAppRole = 'Autotask.Writer';
-  check('policy: write without role rejected', policyDecision(w, { roles: [] }), 'write not permitted: autotask_create_ticket');
+  check('policy: write without role rejected', policyDecision(w, { roles: [] }), 'write not permitted: autotask_create_ticket needs the Autotask.Writer role');
   check('policy: write with role passes', policyDecision(w, { roles: ['Autotask.Writer'] }), null);
   CFG.requiredAppRole = '';
   CFG.readOnly = savedReadOnly;
@@ -457,6 +457,39 @@ check('F2: readOnly defaults to true when unset', CFG.readOnly, true);
   CFG.requiredScope = '';
   check('scope: empty stays empty', advertisedScope(), '');
   [CFG.requiredScope, CFG.audiences] = [savedScope, savedAud];
+}
+
+// --- WRITE_APP_ROLE: writes need their own role; non-writers never see the write runner ---
+{
+  const saved = [CFG.readOnly, CFG.requiredAppRole, CFG.writeAppRole];
+  [CFG.readOnly, CFG.requiredAppRole, CFG.writeAppRole] = [false, 'Autotask.User', 'Autotask.Writer'];
+  const reader = { roles: ['Autotask.User'] };
+  const writer = { roles: ['Autotask.User', 'Autotask.Writer'] };
+  const w = { method: 'tools/call', params: { name: 'autotask_create_ticket_note' } };
+  check('writer role: reader cannot write', policyDecision(w, reader), 'write not permitted: autotask_create_ticket_note needs the Autotask.Writer role');
+  check('writer role: writer can write', policyDecision(w, writer), null);
+  check('writer role: canWrite', [canWrite(reader), canWrite(writer)], [false, true]);
+  check('writer role: reads unaffected for a reader', policyDecision({ method: 'tools/call', params: { name: 'autotask_search_tickets' } }, reader), null);
+
+  const call = (name, toolName) => ({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: { toolName, arguments: {} } } });
+  check('writer role: reader sending a write via the read runner gets the role message',
+    rewriteSplitExecute(call(EXEC_READ, 'autotask_create_ticket_note'), reader).reason, 'write not permitted: autotask_create_ticket_note needs the Autotask.Writer role');
+  check('writer role: writer sending a write via the read runner is pointed at the write runner',
+    rewriteSplitExecute(call(EXEC_READ, 'autotask_create_ticket_note'), writer).reason, `autotask_create_ticket_note changes data: call it with ${EXEC_WRITE}`);
+  const viaWrite = call(EXEC_WRITE, 'autotask_create_ticket_note');
+  check('writer role: writer through the write runner passes', [rewriteSplitExecute(viaWrite, writer).reason, policyDecision(viaWrite, writer)], [null, null]);
+  const viaWriteReader = call(EXEC_WRITE, 'autotask_create_ticket_note');
+  rewriteSplitExecute(viaWriteReader, reader);
+  check('writer role: reader through the write runner refused by policy', policyDecision(viaWriteReader, reader), 'write not permitted: autotask_create_ticket_note needs the Autotask.Writer role');
+
+  const list = JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: [{ name: EXEC_TOOL, inputSchema: { type: 'object' } }] } });
+  const names = async (claims) => JSON.parse(await transformToolsList(fakeUpstream('application/json', list), claims)).result.tools.map((t) => t.name);
+  check('writer role: reader sees no write runner', (await names(reader)).includes(EXEC_WRITE), false);
+  check('writer role: writer sees the write runner', (await names(writer)).includes(EXEC_WRITE), true);
+
+  CFG.writeAppRole = '';
+  check('writer role: unset falls back to REQUIRED_APP_ROLE', [canWrite(reader), canWrite({ roles: [] })], [true, false]);
+  [CFG.readOnly, CFG.requiredAppRole, CFG.writeAppRole] = saved;
 }
 
 console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURES`);

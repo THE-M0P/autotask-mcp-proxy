@@ -53,6 +53,7 @@ export const CFG = {
   audiences: (process.env.AUDIENCE || '').split(',').map((s) => s.trim()).filter(Boolean),
   requiredScope: process.env.REQUIRED_SCOPE || '', // e.g. "autotask_access"
   requiredAppRole: process.env.REQUIRED_APP_ROLE || '', // e.g. "Autotask.User"
+  writeAppRole: process.env.WRITE_APP_ROLE || '', // e.g. "Autotask.Writer"; empty = REQUIRED_APP_ROLE gates writes too
   allowedClientApps: (process.env.ALLOWED_CLIENT_APPS || '').split(',').map((s) => s.trim()).filter(Boolean), // azp allow-list
   exactEmailOnly: (process.env.EXACT_EMAIL_MATCH_ONLY ?? 'true').toLowerCase() !== 'false', // F5: no loose single match
   logFormat: (process.env.LOG_FORMAT || '').toLowerCase(), // 'json' → structured audit record (F6)
@@ -447,9 +448,22 @@ export function writeToolInCall(rpc) {
  */
 export const readOnlyRefusal = (tool) => `read-only pilot: ${tool} changes data, and writes are turned off`;
 
+/** The role a write needs: WRITE_APP_ROLE, else REQUIRED_APP_ROLE (empty = none). */
+const writeRole = () => CFG.writeAppRole || CFG.requiredAppRole;
+
+/** Whether this caller may write: READ_ONLY off and, when a write role is set, the token carries it. */
+export function canWrite(claims) {
+  if (CFG.readOnly) return false;
+  const role = writeRole();
+  return !role || (claims?.roles || []).includes(role);
+}
+
+export function writeRefusal(tool) {
+  return CFG.readOnly ? readOnlyRefusal(tool) : `write not permitted: ${tool} needs the ${writeRole()} role`;
+}
+
 export function policyDecision(rpc, claims) {
   if (!rpc) return null;
-  const roles = claims?.roles || [];
   for (const r of Array.isArray(rpc) ? rpc : [rpc]) {
     if (r?.method !== 'tools/call') continue;
     const name = r.params?.name;
@@ -458,10 +472,7 @@ export function policyDecision(rpc, claims) {
     if (TOOL_ALLOWLIST.size && (!TOOL_ALLOWLIST.has(name) || !TOOL_ALLOWLIST.has(tool))) {
       return `not allow-listed: ${tool}`;
     }
-    if (isWriteTool(tool) && CFG.readOnly) return readOnlyRefusal(tool);
-    if (isWriteTool(tool) && CFG.requiredAppRole && !roles.includes(CFG.requiredAppRole)) {
-      return `write not permitted: ${tool}`;
-    }
+    if (isWriteTool(tool) && !canWrite(claims)) return writeRefusal(tool);
   }
   return null;
 }
@@ -486,13 +497,14 @@ function execVariant(upstreamTool, name, description, readOnly) {
  * tool is rejected; the unadvertised upstream runner is rejected so a write
  * can't skip the confirming tool.
  */
-export function rewriteSplitExecute(rpc) {
+export function rewriteSplitExecute(rpc, claims) {
+  const writer = canWrite(claims);
   let changed = false;
   for (const r of !rpc ? [] : Array.isArray(rpc) ? rpc : [rpc]) {
     if (r?.method !== 'tools/call') continue;
     const name = r.params?.name;
     if (name === EXEC_TOOL) {
-      const use = CFG.readOnly ? EXEC_READ : `${EXEC_READ} or ${EXEC_WRITE}`;
+      const use = writer ? `${EXEC_READ} or ${EXEC_WRITE}` : EXEC_READ;
       return { reason: `call ${use}, not ${EXEC_TOOL}`, changed };
     }
     if (name !== EXEC_READ && name !== EXEC_WRITE) continue;
@@ -501,14 +513,14 @@ export function rewriteSplitExecute(rpc) {
     const target = targetTool(r);
     if (target === '__missing__') return { reason: `${name} needs toolName`, changed };
     if (name === EXEC_READ && isWriteTool(target)) {
-      return { reason: CFG.readOnly ? readOnlyRefusal(target) : `${target} changes data: call it with ${EXEC_WRITE}`, changed };
+      return { reason: writer ? `${target} changes data: call it with ${EXEC_WRITE}` : writeRefusal(target), changed };
     }
   }
   return { reason: null, changed };
 }
 
 /** Mutate a parsed tools/list result: split the runner, set readOnlyHint everywhere, add docs tools. */
-function annotateToolsList(obj) {
+function annotateToolsList(obj, claims) {
   const tools = obj.result.tools;
   const out = [];
   for (const t of tools) {
@@ -516,7 +528,7 @@ function annotateToolsList(obj) {
       out.push(execVariant(t, EXEC_READ,
         `Run a read-only Autotask tool by name (search_*, get_*, list_* tools) after finding it with autotask_list_category_tools or autotask_router. Tools that create, update or delete data are rejected here; use ${EXEC_WRITE} for those.`,
         true));
-      if (!CFG.readOnly) {
+      if (canWrite(claims)) {
         out.push(execVariant(t, EXEC_WRITE,
           'Run an Autotask tool that creates, updates or deletes data (create_*, update_*, delete_* tools). The user is asked to confirm before it runs.',
           false));
@@ -675,7 +687,7 @@ function harvestReadOnlyHints(obj) {
  * Transform a tools/list response (JSON or SSE): split the runner, annotate,
  * add the docs tools. Returns the transformed body as a string, or null.
  */
-export async function transformToolsList(upstream) {
+export async function transformToolsList(upstream, claims) {
   const chunks = [];
   const reader = upstream.body.getReader();
   for (;;) {
@@ -689,7 +701,7 @@ export async function transformToolsList(upstream) {
   const merge = (obj) => {
     harvestReadOnlyHints(obj);
     if (!Array.isArray(obj?.result?.tools)) return false;
-    annotateToolsList(obj);
+    annotateToolsList(obj, claims);
     return true;
   };
 
@@ -864,7 +876,7 @@ async function handleMcp(req, res) {
     return respondDocsCall(res, rpc);
   }
 
-  const split = rewriteSplitExecute(rpc);
+  const split = rewriteSplitExecute(rpc, claims);
   const decision = split.reason || policyDecision(rpc, claims);
   if (split.changed) body = Buffer.from(JSON.stringify(rpc));
   if (decision) {
@@ -907,7 +919,7 @@ async function handleMcp(req, res) {
   // tools/list: inject the docs tool into the upstream response
   let merged = null;
   if (rpc?.method === 'tools/list' && upstream.status === 200) {
-    merged = await transformToolsList(upstream);
+    merged = await transformToolsList(upstream, claims);
   }
 
   const headers = Object.fromEntries(upstream.headers.entries());
@@ -995,6 +1007,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     log(`audience: ${CFG.audiences.join(', ') || '(unset — tokens not audience-checked)'}`);
     log(`required scope: ${CFG.requiredScope || '(unset — any scope accepted)'}`);
     log(`read-only: ${CFG.readOnly ? 'ON (write tools rejected)' : 'off (full surface)'}`);
+    if (!CFG.readOnly) log(`write role: ${CFG.writeAppRole || CFG.requiredAppRole || '(none — any caller may write)'}`);
     if (!CFG.s2sSecret) log('WARNING: S2S_SECRET not set — autotask-mcp will reject requests');
     if (!CFG.atUsername) log('WARNING: AUTOTASK_USERNAME not set — resource lookups will fail');
   });
